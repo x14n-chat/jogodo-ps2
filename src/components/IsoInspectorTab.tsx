@@ -480,8 +480,12 @@ export function IsoInspectorTab({
   const cacheStatus = useMemo(() => {
     if (!parsedIso || parsedIso.cacheList.length === 0) return null;
     const upperPaths = new Set(parsedIso.files.map((f) => f.path.toUpperCase()));
-    const present = parsedIso.cacheList.filter((p) => upperPaths.has(p.toUpperCase())).length;
-    return { present, total: parsedIso.cacheList.length };
+    const missing = parsedIso.cacheList.filter((p) => !upperPaths.has(p.toUpperCase()));
+    return {
+      present: parsedIso.cacheList.length - missing.length,
+      total: parsedIso.cacheList.length,
+      missing,
+    };
   }, [parsedIso]);
 
   const handleHexJump = () => {
@@ -672,7 +676,14 @@ export function IsoInspectorTab({
               </div>
               <div className="mt-1 text-xs text-[#6B7A94]">
                 {cacheStatus ? (
-                  <span className="inline-flex items-center gap-1">
+                  <span
+                    className="inline-flex items-center gap-1"
+                    title={
+                      cacheStatus.missing.length > 0
+                        ? `Ausentes ou nome diferente: ${cacheStatus.missing.join(', ')}`
+                        : 'Todas as entradas de cache.lst existem na ISO.'
+                    }
+                  >
                     {cacheStatus.present === cacheStatus.total ? (
                       <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
                     ) : (
@@ -1116,7 +1127,8 @@ export function IsoInspectorTab({
                       <div className="overflow-x-auto rounded-lg border border-[#1E2636] bg-[#0B0E14] p-2.5 font-mono text-[10px] leading-5">
                         {hexLines.map((line) => (
                           <div key={line.offset} className="whitespace-pre text-[#B6C2D6]">
-                            <span className="mr-2 text-[#60A5FA]">{line.offset}</span>
+                            <span className="text-[#60A5FA]">{line.offset}</span>
+                            {'  '}
                             <span>{line.bytes.join(' ')}</span>
                           </div>
                         ))}

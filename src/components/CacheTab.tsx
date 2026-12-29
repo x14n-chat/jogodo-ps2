@@ -13,9 +13,10 @@ import type { DiscOverviewResponse } from '../types.ts';
 
 interface CacheTabProps {
   data: DiscOverviewResponse;
+  isoFilePaths?: string[] | null;
 }
 
-export function CacheTab({ data }: CacheTabProps) {
+export function CacheTab({ data, isoFilePaths }: CacheTabProps) {
   const [kindFilter, setKindFilter] = useState<'all' | 'archive' | 'video'>('all');
   const [copiedCache, setCopiedCache] = useState(false);
   const [localFiles, setLocalFiles] = useState<string[]>([]);
@@ -30,8 +31,29 @@ export function CacheTab({ data }: CacheTabProps) {
     ...data.cacheEntries.map((c) => c.filename),
   ];
 
+  const hasIso = Boolean(isoFilePaths && isoFilePaths.length > 0);
+  const isoUpperNames = new Set((isoFilePaths ?? []).map((p) => (p.split('/').pop() ?? p).toUpperCase()));
   const localLowerSet = new Set(localFiles.map((f) => f.toLowerCase()));
-  const matchedCount = expectedNames.filter((name) => localLowerSet.has(name.toLowerCase())).length;
+  const activeCheck = localFiles.length > 0 || hasIso;
+
+  const isPresent = (filename: string) => {
+    if (localFiles.length > 0) return localLowerSet.has(filename.toLowerCase());
+    if (hasIso) return isoUpperNames.has(filename.toUpperCase());
+    return false;
+  };
+
+  const findTypoAlias = (filename: string): string | null => {
+    if (!hasIso) return null;
+    if (filename.toUpperCase() === 'DZ2OPEU.SFD' && isoUpperNames.has('DBZ2OPEU.SFD')) {
+      return 'DBZ2OPEU.SFD';
+    }
+    if (filename.toUpperCase() === 'DZ2OPUS.SFD' && isoUpperNames.has('DBZ2OPUS.SFD')) {
+      return 'DBZ2OPUS.SFD';
+    }
+    return null;
+  };
+
+  const matchedCount = expectedNames.filter((name) => isPresent(name)).length;
 
   const handleCopyCache = async () => {
     const text = data.cacheEntries.map((c) => c.path).join('\n');
@@ -54,14 +76,28 @@ export function CacheTab({ data }: CacheTabProps) {
             <FolderSearch className="mt-0.5 h-5 w-5 shrink-0 text-[#60A5FA]" />
             <div>
               <h2 className="text-sm font-semibold text-[#E6ECF5]">
-                Verificador Local de Arquivos do Disco
+                {hasIso && localFiles.length === 0
+                  ? 'Conferência automática da ISO carregada'
+                  : 'Verificador Local de Arquivos do Disco'}
               </h2>
               <p className="mt-1 text-xs leading-relaxed text-[#8D9CB5]">
-                Selecione arquivos do seu backup legal local para conferir se os nomes correspondem a{' '}
-                <code className="font-mono text-[#CBD5E1]">{data.systemCnf.bootExecutable}</code> e
-                às {data.cacheEntries.length} entradas de{' '}
-                <code className="font-mono text-[#CBD5E1]">cache.lst</code>. A verificação é feita
-                100% no navegador (nenhum arquivo é enviado ao servidor).
+                {hasIso && localFiles.length === 0 ? (
+                  <>
+                    Comparando automaticamente os arquivos dentro da sua{' '}
+                    <strong className="text-[#CBD5E1]">.ISO</strong> com{' '}
+                    <code className="font-mono text-[#CBD5E1]">{data.systemCnf.bootExecutable}</code>{' '}
+                    e as {data.cacheEntries.length} entradas de{' '}
+                    <code className="font-mono text-[#CBD5E1]">cache.lst</code>.
+                  </>
+                ) : (
+                  <>
+                    Selecione arquivos do seu backup legal local para conferir se os nomes
+                    correspondem a{' '}
+                    <code className="font-mono text-[#CBD5E1]">{data.systemCnf.bootExecutable}</code>{' '}
+                    e às {data.cacheEntries.length} entradas de{' '}
+                    <code className="font-mono text-[#CBD5E1]">cache.lst</code>.
+                  </>
+                )}
               </p>
             </div>
           </div>
@@ -97,13 +133,15 @@ export function CacheTab({ data }: CacheTabProps) {
           </div>
         </div>
 
-        {localFiles.length > 0 && (
+        {activeCheck && (
           <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#1E2636] bg-[#0B0E14] px-4 py-2.5 text-xs">
             <span className="text-[#B6C2D6]">
-              {localFiles.length} arquivo(s) verificado(s) localmente.
+              {localFiles.length > 0
+                ? `${localFiles.length} arquivo(s) verificado(s) localmente.`
+                : `${isoFilePaths?.length ?? 0} arquivo(s) lidos diretamente da ISO ativa.`}
             </span>
             <span className="font-mono font-semibold text-[#60A5FA]">
-              {matchedCount} / {expectedNames.length} esperados encontrados
+              {matchedCount} / {expectedNames.length} esperados com nome exato
             </span>
           </div>
         )}
@@ -153,8 +191,8 @@ export function CacheTab({ data }: CacheTabProps) {
 
           <div className="divide-y divide-[#1A2130]">
             {filtered.map((entry) => {
-              const matchedLocally =
-                localFiles.length > 0 && localLowerSet.has(entry.filename.toLowerCase());
+              const present = activeCheck && isPresent(entry.filename);
+              const alias = !present ? findTypoAlias(entry.filename) : null;
               return (
                 <div
                   key={entry.path}
@@ -172,11 +210,19 @@ export function CacheTab({ data }: CacheTabProps) {
                     </div>
                   </div>
                   <div className="shrink-0">
-                    {localFiles.length > 0 ? (
-                      matchedLocally ? (
+                    {activeCheck ? (
+                      present ? (
                         <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400">
                           <CheckCircle2 className="h-3.5 w-3.5" />
-                          Local
+                          {hasIso && localFiles.length === 0 ? 'Na ISO' : 'Local'}
+                        </span>
+                      ) : alias ? (
+                        <span
+                          className="inline-flex items-center gap-1 text-xs font-medium text-amber-300"
+                          title={`No disco real esse arquivo se chama ${alias}`}
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          {alias}
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-xs font-medium text-rose-400">

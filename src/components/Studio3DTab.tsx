@@ -29,6 +29,7 @@ import {
   Sun,
   Upload,
 } from 'lucide-react';
+import { buildThreeGroupFromBudokai, parseBudokaiAsset } from '../utils/budokai.ts';
 
 type DockTab = 'general' | 'parts' | 'transform' | 'animation' | 'guide';
 type LightingPreset = 'studio' | 'day' | 'contrast';
@@ -135,7 +136,11 @@ function colorToHex(color: THREE.Color | null | undefined): string {
   return color ? `#${color.getHexString()}` : '#ffffff';
 }
 
-export function Studio3DTab() {
+interface Studio3DTabProps {
+  externalModel?: { group: THREE.Group; label: string; requestId: number } | null;
+}
+
+export function Studio3DTab({ externalModel }: Studio3DTabProps = {}) {
   const mountRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textureInputRef = useRef<HTMLInputElement>(null);
@@ -935,19 +940,38 @@ export function Studio3DTab() {
     };
   }, []);
 
+  // Mount models sent straight from Conversor PS2
+  useEffect(() => {
+    if (!externalModel || !sceneApiRef.current) return;
+    sceneApiRef.current.setModel(externalModel.group, externalModel.label);
+  }, [externalModel]);
+
   const loadFiles = async (files: File[]) => {
     const api = sceneApiRef.current;
     if (!api || files.length === 0) return;
     setError(null);
 
     const modelFile =
-      files.find((f) => /\.(glb|gltf|obj)$/i.test(f.name)) ?? files[0];
+      files.find((f) => /\.(glb|gltf|obj|amb|amo|amg)$/i.test(f.name)) ?? files[0];
     const ext = (modelFile.name.split('.').pop() ?? '').toLowerCase();
     const mtlFile = files.find((f) => /\.mtl$/i.test(f.name));
 
     setStatus(`Carregando ${modelFile.name}…`);
     try {
-      if (ext === 'glb' || ext === 'gltf') {
+      if (ext === 'amb' || ext === 'amo' || ext === 'amg') {
+        const buf = new Uint8Array(await modelFile.arrayBuffer());
+        const parsed = parseBudokaiAsset(buf, modelFile.name);
+        if (!parsed.hasModel) {
+          setStatus('');
+          setError(
+            parsed.warnings[0] ??
+              'Nenhuma malha 3D decodificável encontrada neste arquivo PS2.',
+          );
+          return;
+        }
+        const group = buildThreeGroupFromBudokai(parsed);
+        api.setModel(group, `${modelFile.name} (PS2)`);
+      } else if (ext === 'glb' || ext === 'gltf') {
         const buf = await modelFile.arrayBuffer();
         new GLTFLoader().parse(
           buf,
@@ -1031,7 +1055,7 @@ export function Studio3DTab() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".glb,.gltf,.obj,.mtl,.png,.jpg,.jpeg,.webp"
+        accept=".glb,.gltf,.obj,.mtl,.png,.jpg,.jpeg,.webp,.amb,.amo,.amg"
         onChange={handleFileInput}
         className="hidden"
       />

@@ -12,6 +12,7 @@ import {
   PackagePlus,
   RefreshCw,
   Search,
+  Sparkles,
   Undo2,
   X,
 } from 'lucide-react';
@@ -31,9 +32,18 @@ interface AfsState {
   entries: AfsEntry[];
 }
 
+interface IsoAfsOption {
+  path: string;
+  name: string;
+  size: number;
+}
+
 interface AfsExtractorTabProps {
   externalSource?: AfsSource | null;
   onApplyToIso?: (isoPath: string, afsName: string, blob: Blob) => void;
+  isoAfsOptions?: IsoAfsOption[];
+  onPickIsoAfs?: (path: string) => void;
+  onConvertEntry?: (name: string, bytes: Uint8Array) => void;
 }
 
 const HEX_PAGE_SIZE = 256;
@@ -59,7 +69,13 @@ function formatDuration(sec: number): string {
   return `${mins}:${rem.toFixed(1).padStart(4, '0')}`;
 }
 
-export function AfsExtractorTab({ externalSource, onApplyToIso }: AfsExtractorTabProps) {
+export function AfsExtractorTab({
+  externalSource,
+  onApplyToIso,
+  isoAfsOptions,
+  onPickIsoAfs,
+  onConvertEntry,
+}: AfsExtractorTabProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const replaceInputRef = useRef<HTMLInputElement>(null);
 
@@ -390,6 +406,36 @@ export function AfsExtractorTab({ externalSource, onApplyToIso }: AfsExtractorTa
             {error ?? status}
           </div>
         )}
+
+        {isoAfsOptions && isoAfsOptions.length > 0 && onPickIsoAfs && (
+          <div className="mt-4 border-t border-[#1E2636] pt-3">
+            <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-[#7F8EA8]">
+              Arquivos .AFS encontrados na ISO carregada (clique para abrir direto):
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {isoAfsOptions.map((opt) => {
+                const isActive = afsState?.file.isoPath === opt.path;
+                return (
+                  <button
+                    key={opt.path}
+                    type="button"
+                    onClick={() => onPickIsoAfs(opt.path)}
+                    className={`rounded-lg border px-2.5 py-1.5 font-mono text-xs transition ${
+                      isActive
+                        ? 'border-[#3B82F6] bg-[#2563EB] text-white'
+                        : 'border-[#263248] bg-[#161D2B] text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white'
+                    }`}
+                  >
+                    {opt.name}{' '}
+                    <span className={isActive ? 'text-blue-100' : 'text-[#6B7A94]'}>
+                      ({(opt.size / 1048576).toFixed(0)} MB)
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {afsState ? (
@@ -512,6 +558,27 @@ export function AfsExtractorTab({ externalSource, onApplyToIso }: AfsExtractorTa
                                 Ver
                               </button>
                             )}
+                            {onConvertEntry &&
+                              entry.size > 0 &&
+                              ['amb', 'amo', 'amg', 'amt'].includes(entry.ext) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void (async () => {
+                                      const src =
+                                        replacements.get(entry.index) ??
+                                        afsState.file.slice(entry.offset, entry.offset + entry.size);
+                                      const buf = new Uint8Array(await src.arrayBuffer());
+                                      onConvertEntry(entry.name, buf);
+                                    })();
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded border border-[#2563EB]/50 bg-[#1D4ED8]/20 px-2 py-1 text-[11px] font-medium text-[#93C5FD] hover:bg-[#1D4ED8]/35"
+                                  title="Converter modelo 3D / texturas PNG"
+                                >
+                                  <Sparkles className="h-3 w-3" />
+                                  3D
+                                </button>
+                              )}
                             <button
                               type="button"
                               onClick={() => triggerReplace(entry.index)}
@@ -629,8 +696,32 @@ export function AfsExtractorTab({ externalSource, onApplyToIso }: AfsExtractorTa
                 {/* #AMB / #AMT / #SFD Container Metadata */}
                 {containerInfo && (
                   <div className="space-y-2.5 rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3.5">
-                    <div className="text-xs font-semibold text-[#93C5FD]">
-                      {containerInfo.formatLabel}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-semibold text-[#93C5FD]">
+                        {containerInfo.formatLabel}
+                      </div>
+                      {onConvertEntry &&
+                        ['amb', 'amo', 'amg', 'amt'].includes(selectedEntry.ext) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void (async () => {
+                                const src =
+                                  replacements.get(selectedEntry.index) ??
+                                  afsState.file.slice(
+                                    selectedEntry.offset,
+                                    selectedEntry.offset + selectedEntry.size,
+                                  );
+                                const buf = new Uint8Array(await src.arrayBuffer());
+                                onConvertEntry(selectedEntry.name, buf);
+                              })();
+                            }}
+                            className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            Converter 3D/PNG
+                          </button>
+                        )}
                     </div>
                     <div className="space-y-1 text-xs">
                       {containerInfo.details.map((d) => (

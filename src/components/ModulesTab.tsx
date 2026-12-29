@@ -12,10 +12,13 @@ import {
 } from 'lucide-react';
 import type { IrxModuleDetail, IrxModuleSummary, ModuleCategory } from '../types.ts';
 
+import { buildHexLines } from '../utils/afs.ts';
+
 interface ModulesTabProps {
   modules: IrxModuleSummary[];
   selectedModuleName: string;
   onSelectModule: (name: string) => void;
+  localDetails?: Map<string, { detail: IrxModuleDetail; bytes: Uint8Array }> | null;
 }
 
 const CATEGORY_LABELS: Record<'all' | ModuleCategory, string> = {
@@ -40,7 +43,12 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
-export function ModulesTab({ modules, selectedModuleName, onSelectModule }: ModulesTabProps) {
+export function ModulesTab({
+  modules,
+  selectedModuleName,
+  onSelectModule,
+  localDetails,
+}: ModulesTabProps) {
   const [categoryFilter, setCategoryFilter] = useState<'all' | ModuleCategory>('all');
   const [query, setQuery] = useState('');
   const [detail, setDetail] = useState<IrxModuleDetail | null>(null);
@@ -56,6 +64,22 @@ export function ModulesTab({ modules, selectedModuleName, onSelectModule }: Modu
 
   useEffect(() => {
     if (!selectedModuleName) return;
+
+    const localEntry = localDetails?.get(selectedModuleName);
+    if (localEntry) {
+      setError(null);
+      setLoading(false);
+      const safeOffset = Math.max(0, Math.min(hexOffset, Math.max(0, localEntry.bytes.length - 1)));
+      const safeLen = Math.max(0, Math.min(HEX_PAGE_SIZE, localEntry.bytes.length - safeOffset));
+      setDetail({
+        ...localEntry.detail,
+        hexOffset: safeOffset,
+        hexLength: safeLen,
+        hexLines: buildHexLines(localEntry.bytes, safeOffset, safeLen),
+      });
+      return;
+    }
+
     let cancelled = false;
     setLoading(true);
     setError(null);
@@ -80,7 +104,21 @@ export function ModulesTab({ modules, selectedModuleName, onSelectModule }: Modu
     return () => {
       cancelled = true;
     };
-  }, [selectedModuleName, hexOffset]);
+  }, [selectedModuleName, hexOffset, localDetails]);
+
+  const handleDownloadLocal = () => {
+    if (!detail) return;
+    const localEntry = localDetails?.get(detail.name);
+    if (!localEntry) return;
+    const copy = new Uint8Array(localEntry.bytes.byteLength);
+    copy.set(localEntry.bytes);
+    const url = URL.createObjectURL(new Blob([copy.buffer], { type: 'application/octet-stream' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = detail.name;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+  };
 
   const filteredModules = modules.filter((mod) => {
     const matchesCat = categoryFilter === 'all' || mod.category === categoryFilter;
@@ -208,13 +246,24 @@ export function ModulesTab({ modules, selectedModuleName, onSelectModule }: Modu
                 </p>
               </div>
 
-              <a
-                href={`/api/modules/${encodeURIComponent(detail.name)}/download`}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#263248] bg-[#161D2B] px-3 py-2 text-xs font-medium text-[#E6ECF5] transition hover:border-[#3B82F6] hover:text-white"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Baixar .IRX ({formatBytes(detail.size)})
-              </a>
+              {localDetails?.has(detail.name) ? (
+                <button
+                  type="button"
+                  onClick={handleDownloadLocal}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#263248] bg-[#161D2B] px-3 py-2 text-xs font-medium text-[#E6ECF5] transition hover:border-[#3B82F6] hover:text-white"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Baixar .IRX ({formatBytes(detail.size)})
+                </button>
+              ) : (
+                <a
+                  href={`/api/modules/${encodeURIComponent(detail.name)}/download`}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#263248] bg-[#161D2B] px-3 py-2 text-xs font-medium text-[#E6ECF5] transition hover:border-[#3B82F6] hover:text-white"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Baixar .IRX ({formatBytes(detail.size)})
+                </a>
+              )}
             </div>
 
             {/* Sub-tabs */}
