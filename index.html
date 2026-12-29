@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DBZ Budokai 3 — Ferramentas</title>
+<style>
+  :root { color-scheme: dark; --bg:#14161a; --panel:#1d2027; --line:#2c303a; --fg:#e6e8ee; --dim:#9aa1ad; --acc:#f5a524; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 system-ui, "Segoe UI", sans-serif; }
+  header { display:flex; align-items:center; gap:16px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); }
+  header h1 { font-size:16px; margin:0; }
+  header span.note { color:var(--dim); font-size:12px; }
+  nav { display:flex; gap:6px; }
+  nav button { background:none; border:1px solid var(--line); color:var(--fg); padding:6px 14px; border-radius:6px; cursor:pointer; }
+  nav button.active { background:var(--acc); border-color:var(--acc); color:#14161a; font-weight:600; }
+  main { padding:16px; }
+  .panel { display:none; }
+  .panel.open { display:block; }
+  .drop { border:1px dashed var(--line); border-radius:8px; padding:14px; margin-bottom:12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  .drop input[type=file] { color:var(--fg); }
+  button.btn { background:#2a2f3a; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; }
+  button.btn:disabled { opacity:.45; cursor:default; }
+  button.btn:not(:disabled):hover { border-color:var(--acc); }
+  .status { color:var(--dim); font-size:13px; min-height:20px; }
+  .error { color:#ff7676; }
+  table { width:100%; border-collapse:collapse; margin-top:12px; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:600; font-size:12px; text-transform:uppercase; }
+  td.num, th.num { text-align:right; }
+  tbody tr:hover { background:#1a1d24; }
+  #afs-table-wrap { max-height:60vh; overflow:auto; }
+  #studio { display:grid; grid-template-columns:260px 1fr; gap:12px; min-height:70vh; }
+  #studio-controls { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; display:flex; flex-direction:column; gap:12px; }
+  #studio-controls fieldset { border:1px solid var(--line); border-radius:6px; margin:0; padding:8px 10px; }
+  #studio-controls legend { color:var(--dim); font-size:12px; padding:0 4px; }
+  #studio-controls label { display:flex; align-items:center; gap:8px; justify-content:space-between; margin:4px 0; }
+  #viewport { position:relative; background:#0c0e11; border:1px solid var(--line); border-radius:8px; overflow:hidden; min-height:420px; }
+  #viewport canvas { display:block; }
+  #viewport-info { position:absolute; left:10px; bottom:8px; font-size:12px; color:var(--dim); pointer-events:none; }
+  @media (max-width: 800px) { #studio { grid-template-columns:1fr; } }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+</head>
+<body>
+<header>
+  <h1>DBZ Budokai 3 — Ferramentas</h1>
+  <nav>
+    <button id="tab-afs" class="active" data-panel="panel-afs">Extrator AFS</button>
+    <button id="tab-studio" data-panel="panel-studio">Estúdio 3D</button>
+  </nav>
+  <span class="note">os arquivos ficam só no seu navegador — nada é enviado</span>
+</header>
+<main>
+  <section id="panel-afs" class="panel open">
+    <div class="drop">
+      <input type="file" id="afs-file" accept=".afs,.AFS">
+      <button class="btn" id="afs-zip" disabled>Baixar tudo (.zip)</button>
+    </div>
+    <div id="afs-status" class="status"></div>
+    <div id="afs-table-wrap">
+      <table id="afs-table" hidden>
+        <thead>
+          <tr><th class="num">#</th><th class="num">Offset</th><th class="num">Tamanho</th><th>Tipo</th><th></th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="panel-studio" class="panel">
+    <div id="studio">
+      <div id="studio-controls">
+        <fieldset>
+          <legend>Modelo</legend>
+          <input type="file" id="model-file" accept=".glb,.gltf,.obj">
+        </fieldset>
+        <fieldset>
+          <legend>Ajustes</legend>
+          <label>Escala <input type="range" id="m-scale" min="0.1" max="5" step="0.05" value="1"><span id="m-scale-val">1.00</span></label>
+          <label>Cor <input type="color" id="m-color" value="#ffffff"><button class="btn" id="m-color-clear">Original</button></label>
+          <label>Wireframe <input type="checkbox" id="m-wire"></label>
+          <button class="btn" id="m-reset">Resetar</button>
+        </fieldset>
+        <fieldset>
+          <legend>Exportar</legend>
+          <button class="btn" id="m-export-glb" disabled>Baixar .glb</button>
+          <button class="btn" id="m-export-obj" disabled>Baixar .obj</button>
+        </fieldset>
+        <div id="studio-status" class="status"></div>
+      </div>
+      <div id="viewport">
+        <div id="viewport-info"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+/* ---------- abas ---------- */
+const tabs = document.querySelectorAll('nav button');
+for (const t of tabs) {
+  t.addEventListener('click', () => {
+    tabs.forEach(b => b.classList.toggle('active', b === t));
+    document.querySelectorAll('.panel').forEach(p => p.classList.toggle('open', p.id === t.dataset.panel));
+  });
+}
+
+/* ============================================================
+   ABA 1 — Extrator AFS (100% local)
+   Formato (mesmo layout do tools/assets/afs.py do decomp):
+     "AFS\0" | uint32 contagem | contagem x (uint32 offset, uint32 tamanho)
+   Sem nomes de arquivo; o tipo é detectado pelos primeiros bytes.
+   ============================================================ */
+const afsFileInput = document.getElementById('afs-file');
+const afsStatus = document.getElementById('afs-status');
+const afsTable = document.getElementById('afs-table');
+const afsTbody = afsTable.querySelector('tbody');
+const afsZipBtn = document.getElementById('afs-zip');
+let afsState = null; // { file, entries }
+
+const ascii = (bytes, a, b) => {
+  let s = '';
+  for (let i = a; i < Math.min(b, bytes.length); i++) s += String.fromCharCode(bytes[i]);
+  return s;
+};
+
+function detectExtension(head, nextHead) {
+  const n = nextHead || new Uint8Array(0);
+  if (head.length >= 4 && head[0] === 0x23) {
+    const tag = ascii(head, 1, 4);
+    if (/^[A-Za-z0-9]{3}$/.test(tag)) return tag.toLowerCase();
+  }
+  if (head.length >= 5 && head[0] === 0x80 && head[1] === 0x00 && (head[4] === 0x03 || head[4] === 0x04)) return 'adx';
+  if (head.length >= 4 && head[0] === 0 && head[1] === 0 && head[2] === 1 && head[3] === 0xba) return 'sfd';
+  if (head.length >= 8 && ascii(head, 0, 8) === 'IECSsreV') {
+    return head.length >= 24 && ascii(head, 16, 24) === 'IECSuqeS' ? 'sq' : 'hd';
+  }
+  if (n.length >= 24 && ascii(n, 0, 8) === 'IECSsreV' && ascii(n, 16, 24) === 'IECSdaeH') return 'bd';
+  if (head.length >= 4 && ascii(head, 0, 4) === 'PS2D') return 'ps2d';
+  return 'bin';
+}
+
+async function parseAfs(file) {
+  if (file.size < 8) throw new Error('Arquivo muito pequeno para ser AFS.');
+  const head = new DataView(await file.slice(0, 8).arrayBuffer());
+  if (ascii(new Uint8Array(head.buffer), 0, 4) !== 'AFS\0') {
+    throw new Error('Não é um arquivo AFS (assinatura inválida).');
+  }
+  const count = head.getUint32(4, true);
+  if (count === 0 || count > 200000 || 8 + count * 8 > file.size) {
+    throw new Error(`Tabela AFS inválida (contagem: ${count}).`);
+  }
+  const table = new DataView(await file.slice(8, 8 + count * 8).arrayBuffer());
+  const entries = [];
+  for (let i = 0; i < count; i++) {
+    const offset = table.getUint32(i * 8, true);
+    const size = table.getUint32(i * 8 + 4, true);
+    if (offset + size > file.size) throw new Error(`Entrada ${i} aponta para fora do arquivo.`);
+    entries.push({ index: i, offset, size });
+  }
+  const heads = [];
+  for (const e of entries) {
+    if (e.size === 0) { heads.push(new Uint8Array(0)); continue; }
+    heads.push(new Uint8Array(await file.slice(e.offset, e.offset + Math.min(e.size, 24)).arrayBuffer()));
+  }
+  for (let i = 0; i < entries.length; i++) {
+    entries[i].ext = entries[i].size === 0 ? 'vazio' : detectExtension(heads[i], heads[i + 1]);
+    entries[i].name = entries[i].size === 0
+      ? `${String(i).padStart(4, '0')}.vazio`
+      : `${String(i).padStart(4, '0')}.${entries[i].ext}`;
+  }
+  return entries;
+}
+
+const fmtBytes = n => n.toLocaleString('pt-BR') + ' B (' + (n / 1048576).toFixed(2) + ' MB)';
+
+function renderAfs(entries) {
+  afsTbody.replaceChildren();
+  for (const e of entries) {
+    const tr = document.createElement('tr');
+    const tdIndex = document.createElement('td'); tdIndex.className = 'num'; tdIndex.textContent = e.index;
+    const tdOff = document.createElement('td'); tdOff.className = 'num'; tdOff.textContent = '0x' + e.offset.toString(16).toUpperCase().padStart(8, '0');
+    const tdSize = document.createElement('td'); tdSize.className = 'num'; tdSize.textContent = e.size.toLocaleString('pt-BR');
+    const tdType = document.createElement('td'); tdType.textContent = e.ext;
+    const tdBtn = document.createElement('td');
+    if (e.size > 0) {
+      const btn = document.createElement('button');
+      btn.className = 'btn';
+      btn.textContent = 'Baixar';
+      btn.addEventListener('click', () => {
+        const blob = afsState.file.slice(e.offset, e.offset + e.size);
+        downloadBlob(blob, e.name);
+      });
+      tdBtn.appendChild(btn);
+    }
+    tr.append(tdIndex, tdOff, tdSize, tdType, tdBtn);
+    afsTbody.appendChild(tr);
+  }
+  afsTable.hidden = false;
+}
+
+function downloadBlob(blob, filename) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+
+afsFileInput.addEventListener('change', async () => {
+  const file = afsFileInput.files[0];
+  afsZipBtn.disabled = true;
+  afsTable.hidden = true;
+  afsState = null;
+  if (!file) return;
+  afsStatus.className = 'status';
+  afsStatus.textContent = `Lendo ${file.name}…`;
+  try {
+    const entries = await parseAfs(file);
+    afsState = { file, entries };
+    const total = entries.reduce((s, e) => s + e.size, 0);
+    afsStatus.textContent = `${file.name}: ${entries.length} entradas, ${fmtBytes(total)} de conteúdo.`;
+    renderAfs(entries);
+    afsZipBtn.disabled = false;
+  } catch (err) {
+    afsStatus.className = 'status error';
+    afsStatus.textContent = 'Erro: ' + err.message;
+  }
+});
+
+afsZipBtn.addEventListener('click', async () => {
+  if (!afsState) return;
+  afsZipBtn.disabled = true;
+  const prev = afsStatus.textContent;
+  afsStatus.className = 'status';
+  afsStatus.textContent = 'Montando ZIP… (arquivos grandes podem consumir muita memória; se falhar, baixe um a um)';
+  try {
+    const zip = new JSZip();
+    for (const e of afsState.entries) {
+      if (e.size > 0) zip.file(e.name, afsState.file.slice(e.offset, e.offset + e.size));
+    }
+    const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+    downloadBlob(blob, afsState.file.name.replace(/\.afs$/i, '') + '.zip');
+    afsStatus.textContent = prev;
+  } catch (err) {
+    afsStatus.className = 'status error';
+    afsStatus.textContent = 'Erro ao gerar ZIP: ' + err.message;
+  } finally {
+    afsZipBtn.disabled = false;
+  }
+});
+
+/* ============================================================
+   ABA 2 — Estúdio 3D (three.js via CDN)
+   ============================================================ */
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
+
+const viewport = document.getElementById('viewport');
+const viewportInfo = document.getElementById('viewport-info');
+const studioStatus = document.getElementById('studio-status');
+const modelFileInput = document.getElementById('model-file');
+const scaleInput = document.getElementById('m-scale');
+const scaleVal = document.getElementById('m-scale-val');
+const colorInput = document.getElementById('m-color');
+const colorClearBtn = document.getElementById('m-color-clear');
+const wireInput = document.getElementById('m-wire');
+const resetBtn = document.getElementById('m-reset');
+const exportGlbBtn = document.getElementById('m-export-glb');
+const exportObjBtn = document.getElementById('m-export-obj');
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+viewport.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0c0e11);
+const camera = new THREE.PerspectiveCamera(50, 1, 0.01, 5000);
+camera.position.set(3, 2, 4);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x333344, 1.4));
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.6);
+dirLight.position.set(4, 8, 5);
+scene.add(dirLight);
+scene.add(new THREE.GridHelper(20, 20, 0x333a45, 0x222831));
+scene.add(new THREE.AxesHelper(1.5));
+
+let currentModel = null;
+  const originalColors = new Map(); // material -> THREE.Color
+
+function resize() {
+  const w = viewport.clientWidth, h = viewport.clientHeight;
+  if (w === 0 || h === 0) return;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(viewport);
+resize();
+
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+
+function clearModel() {
+  if (currentModel) {
+    scene.remove(currentModel);
+    originalColors.clear();
+    currentModel.traverse(o => {
+      if (o.isMesh) {
+        o.geometry?.dispose();
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        for (const m of mats) {
+          for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap']) m[k]?.dispose?.();
+          m.dispose();
+        }
+      }
+    });
+    currentModel = null;
+  }
+  exportGlbBtn.disabled = true;
+  exportObjBtn.disabled = true;
+}
+
+function meshStats(model) {
+  let meshes = 0, tris = 0;
+  model.traverse(o => {
+    if (!o.isMesh) return;
+    meshes++;
+    const g = o.geometry;
+    tris += g.index ? g.index.count / 3 : (g.attributes.position?.count ?? 0) / 3;
+  });
+  return { meshes, tris: Math.round(tris) };
+}
+
+function frameModel(model) {
+  const box = new THREE.Box3().setFromObject(model);
+  if (box.isEmpty()) return;
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const radius = Math.max(size.x, size.y, size.z) * 0.5 || 1;
+  const dist = radius / Math.sin(THREE.MathUtils.degToRad(camera.fov * 0.5)) * 1.3;
+  camera.position.copy(center).add(new THREE.Vector3(dist * 0.9, dist * 0.6, dist));
+  camera.near = Math.max(dist / 1000, 0.001);
+  camera.far = dist * 20;
+  camera.updateProjectionMatrix();
+  controls.target.copy(center);
+  controls.update();
+}
+
+function setModel(model) {
+  clearModel();
+  currentModel = model;
+  scene.add(model);
+  frameModel(model);
+  const { meshes, tris } = meshStats(model);
+  viewportInfo.textContent = `${meshes} malha(s), ${tris.toLocaleString('pt-BR')} triângulos`;
+  scaleInput.value = 1; scaleVal.textContent = '1.00';
+  wireInput.checked = false;
+  colorInput.value = '#ffffff';
+  exportGlbBtn.disabled = false;
+  exportObjBtn.disabled = false;
+  studioStatus.className = 'status';
+  studioStatus.textContent = 'Modelo carregado.';
+}
+
+modelFileInput.addEventListener('change', () => {
+  const file = modelFileInput.files[0];
+  if (!file) return;
+  clearModel();
+  studioStatus.className = 'status';
+  studioStatus.textContent = `Carregando ${file.name}…`;
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const done = obj => {
+    studioStatus.textContent = 'Preparando cena…';
+    setModel(obj);
+    modelFileInput.value = '';
+  };
+  const fail = err => {
+    studioStatus.className = 'status error';
+    studioStatus.textContent = 'Erro ao carregar: ' + (err?.message || err);
+  };
+  file.arrayBuffer().then(buf => {
+    if (ext === 'glb' || ext === 'gltf') {
+      new GLTFLoader().parse(buf, '', gltf => done(gltf.scene), fail);
+    } else if (ext === 'obj') {
+      done(new OBJLoader().parse(new TextDecoder().decode(buf)));
+    } else {
+      fail(new Error('formato não suportado (use .glb, .gltf ou .obj)'));
+    }
+  }).catch(fail);
+});
+
+scaleInput.addEventListener('input', () => {
+  const s = parseFloat(scaleInput.value);
+  scaleVal.textContent = s.toFixed(2);
+  if (currentModel) currentModel.scale.setScalar(s);
+});
+
+function eachMaterial(model, fn) {
+  model.traverse(o => {
+    if (!o.isMesh) return;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    for (const m of mats) fn(m);
+  });
+}
+
+colorInput.addEventListener('input', () => {
+  if (!currentModel) return;
+  const c = new THREE.Color(colorInput.value);
+  eachMaterial(currentModel, m => {
+    if (!m.color) return;
+    if (!originalColors.has(m)) originalColors.set(m, m.color.clone());
+    m.color.copy(c);
+  });
+});
+
+colorClearBtn.addEventListener('click', () => {
+  if (!currentModel) return;
+  for (const [m, c] of originalColors) m.color.copy(c);
+  originalColors.clear();
+  colorInput.value = '#ffffff';
+});
+
+wireInput.addEventListener('change', () => {
+  if (!currentModel) return;
+  eachMaterial(currentModel, m => { m.wireframe = wireInput.checked; });
+});
+
+resetBtn.addEventListener('click', () => {
+  if (!currentModel) return;
+  scaleInput.value = 1; scaleVal.textContent = '1.00';
+  currentModel.scale.setScalar(1);
+  wireInput.checked = false;
+  eachMaterial(currentModel, m => { m.wireframe = false; });
+  for (const [m, c] of originalColors) m.color.copy(c);
+  originalColors.clear();
+  colorInput.value = '#ffffff';
+  frameModel(currentModel);
+});
+
+exportGlbBtn.addEventListener('click', () => {
+  if (!currentModel) return;
+  studioStatus.className = 'status';
+  studioStatus.textContent = 'Exportando GLB…';
+  new GLTFExporter().parse(currentModel, result => {
+    downloadBlob(new Blob([result], { type: 'model/gltf-binary' }), 'modelo.glb');
+    studioStatus.textContent = 'GLB exportado.';
+  }, err => {
+    studioStatus.className = 'status error';
+    studioStatus.textContent = 'Erro ao exportar: ' + (err?.message || err);
+  }, { binary: true });
+});
+
+exportObjBtn.addEventListener('click', () => {
+  if (!currentModel) return;
+  const text = new OBJExporter().parse(currentModel);
+  downloadBlob(new Blob([text], { type: 'text/plain' }), 'modelo.obj');
+  studioStatus.textContent = 'OBJ exportado (sem texturas).';
+});
+</script>
+</body>
+</html>
