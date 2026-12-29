@@ -1,0 +1,5 @@
+{
+  "name": "jogodo-ps2 — DBZ Budokai 3 Disc & IRX Inspector",
+  "description": "Inspetor web de configuração de boot (SYSTEM.CNF), lista de cache (cache.lst) e módulos IOP (.irx) do repositório jogodo-ps2 (Dragon Ball Z - Budokai 3 USA Greatest Hits).",
+  "requestFramePermissions": []
+}
