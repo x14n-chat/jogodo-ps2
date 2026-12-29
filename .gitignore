@@ -1,0 +1,20 @@
+# Imagens e arquivos grandes de jogos
+*.iso
+*.ISO
+*.img
+*.IMG
+*.bin
+*.gz
+*.7z
+*.rar
+*.zip
+
+# Conteúdo extraído do jogo (acima do limite do GitHub / direitos autorais)
+*.afs
+*.sfd
+dummy.dat
+SLUS_209.98
+
+# Pastas de jogos/roms
+DATA/
+DBZ Budokai 3 - MOD/
