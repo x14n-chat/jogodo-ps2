@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import type { DiscOverviewResponse } from '../types.ts';
 import { parseAfs, type AfsEntry, type AfsSource } from '../utils/afs.ts';
-import { probeBudokaiContainerTags } from '../utils/budokai.ts';
+import { classifyBudokaiRole, probeBudokaiContainerTags, type BudokaiAssetRole } from '../utils/budokai.ts';
 import type { IsoFileEntry, ParsedIso } from '../utils/iso9660.ts';
 import {
   BUDOKAI3_STAGE_SLOTS,
@@ -107,10 +107,22 @@ export function StageExplorerTab({
   const [inspectedBytes, setInspectedBytes] = useState<Uint8Array | null>(null);
   const [inspectedLoading, setInspectedLoading] = useState(false);
   const [ambProbeMap, setAmbProbeMap] = useState<
-    Record<number, { has3d: boolean; hasTex: boolean; hasFx: boolean; tags: string[] }>
+    Record<
+      number,
+      {
+        has3d: boolean;
+        hasTex: boolean;
+        hasFx: boolean;
+        role: BudokaiAssetRole | 'none';
+        nodeCount: number;
+        tags: string[];
+      }
+    >
   >({});
   const [ambProbing, setAmbProbing] = useState<{ done: number; total: number } | null>(null);
-  const [onlyVerified3d, setOnlyVerified3d] = useState(false);
+  const [visualRoleFilter, setVisualRoleFilter] = useState<
+    'all' | 'verified3d' | 'character' | 'stage' | 'object'
+  >('all');
 
   // Automatically locate and index DATA_CMN.AFS whenever an ISO is loaded
   useEffect(() => {
@@ -299,7 +311,7 @@ export function StageExplorerTab({
     setScanError(null);
     setAmbProbeMap({});
     setAmbProbing(null);
-    setOnlyVerified3d(false);
+    setVisualRoleFilter('all');
     try {
       const baseSlice = parsedIso.file.slice(archive.offset, archive.offset + archive.size);
       const source: AfsSource = {
@@ -353,7 +365,14 @@ export function StageExplorerTab({
     void (async () => {
       const localMap: Record<
         number,
-        { has3d: boolean; hasTex: boolean; hasFx: boolean; tags: string[] }
+        {
+          has3d: boolean;
+          hasTex: boolean;
+          hasFx: boolean;
+          role: BudokaiAssetRole | 'none';
+          nodeCount: number;
+          tags: string[];
+        }
       > = {};
 
       const readAscii4 = (arr: Uint8Array, pos: number) => {
@@ -366,24 +385,115 @@ export function StageExplorerTab({
         return s;
       };
 
+      const readAsciiN = (arr: Uint8Array, pos: number, len: number) => {
+        let s = '';
+        const end = Math.min(arr.length, pos + len);
+        for (let i = pos; i < end; i += 1) {
+          const c = arr[i];
+          if (c === 0) break;
+          s += c >= 32 && c <= 126 ? String.fromCharCode(c) : '';
+        }
+        return s.trim();
+      };
+
+      const readRoleFromAmg = async (
+        absBase: number,
+        entrySize: number,
+        amgRelOffset: number,
+      ): Promise<{ role: BudokaiAssetRole; nodeCount: number }> => {
+        if (amgRelOffset + 0x20 > entrySize) return { role: 'object', nodeCount: 0 };
+        const hdr = new Uint8Array(
+          await parsedIso.file.slice(absBase + amgRelOffset, absBase + amgRelOffset + 0x20).arrayBuffer(),
+        );
+        if (readAscii4(hdr, 0) !== '#AMG') return { role: 'object', nodeCount: 0 };
+        const hv = new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength);
+        const nodeCount = hv.getUint32(0x10, true);
+        const declaredSize = hv.getUint32(0x1c, true);
+        const names: string[] = [];
+        if (
+          declaredSize > 0 &&
+          nodeCount > 0 &&
+          nodeCount <= 256 &&
+          amgRelOffset + declaredSize + nodeCount * 32 <= entrySize
+        ) {
+          const nameBuf = new Uint8Array(
+            await parsedIso.file
+              .slice(
+                absBase + amgRelOffset + declaredSize,
+                absBase + amgRelOffset + declaredSize + Math.min(nodeCount, 48) * 32,
+              )
+              .arrayBuffer(),
+          );
+          for (let ni = 0; ni < Math.min(nodeCount, 48); ni += 1) {
+            const label = readAsciiN(nameBuf, ni * 32, 32);
+            if (label) names.push(label);
+          }
+        }
+        return { role: classifyBudokaiRole(names, nodeCount, entrySize), nodeCount };
+      };
+
+      const readRoleFromAmo = async (
+        absBase: number,
+        entrySize: number,
+        amoRelOffset: number,
+      ): Promise<{ role: BudokaiAssetRole; nodeCount: number }> => {
+        if (amoRelOffset + 0x20 > entrySize) return { role: 'object', nodeCount: 0 };
+        const hdr = new Uint8Array(
+          await parsedIso.file.slice(absBase + amoRelOffset, absBase + amoRelOffset + 0x20).arrayBuffer(),
+        );
+        if (readAscii4(hdr, 0) !== '#AMO') return { role: 'object', nodeCount: 0 };
+        const hv = new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength);
+        const amgCount = hv.getUint32(0x18, true);
+        const amgTableOff = hv.getUint32(0x1c, true);
+        if (amgCount === 0 || amgCount > 512 || amoRelOffset + amgTableOff + 4 > entrySize) {
+          return { role: 'object', nodeCount: 0 };
+        }
+        const ptrBuf = new Uint8Array(
+          await parsedIso.file
+            .slice(absBase + amoRelOffset + amgTableOff, absBase + amoRelOffset + amgTableOff + 4)
+            .arrayBuffer(),
+        );
+        const relPtr = new DataView(ptrBuf.buffer, ptrBuf.byteOffset, 4).getUint32(0, true);
+        return readRoleFromAmg(absBase, entrySize, amoRelOffset + relPtr);
+      };
+
       for (let idx = 0; idx < targets.length; idx += 1) {
         if (cancelled) return;
         const entry = targets[idx];
+        const absBase = activeScanArchive.offset + entry.offset;
         if (entry.ext === 'amo' || entry.ext === 'amg') {
-          localMap[entry.index] = {
-            has3d: true,
-            hasTex: false,
-            hasFx: false,
-            tags: [`#${entry.ext.toUpperCase()}`],
-          };
+          try {
+            const info =
+              entry.ext === 'amo'
+                ? await readRoleFromAmo(absBase, entry.size, 0)
+                : await readRoleFromAmg(absBase, entry.size, 0);
+            localMap[entry.index] = {
+              has3d: true,
+              hasTex: false,
+              hasFx: false,
+              role: info.role,
+              nodeCount: info.nodeCount,
+              tags: [`#${entry.ext.toUpperCase()}`],
+            };
+          } catch {
+            localMap[entry.index] = {
+              has3d: true,
+              hasTex: false,
+              hasFx: false,
+              role: 'object',
+              nodeCount: 0,
+              tags: [`#${entry.ext.toUpperCase()}`],
+            };
+          }
         } else {
           try {
-            const absBase = activeScanArchive.offset + entry.offset;
             const headBuf = new Uint8Array(
               await parsedIso.file.slice(absBase, absBase + Math.min(32, entry.size)).arrayBuffer(),
             );
             const tagSet = new Set<string>();
             let needsDeepProbe = false;
+            let firstAmoOff: number | null = null;
+            let firstAmgOff: number | null = null;
 
             if (headBuf.length >= 0x18 && readAscii4(headBuf, 0) === '#AMB') {
               tagSet.add('#AMB');
@@ -410,6 +520,8 @@ export function StageExplorerTab({
                     const t = readAscii4(magic, 0);
                     if (t.startsWith('#')) {
                       tagSet.add(t);
+                      if (t === '#AMO' && firstAmoOff === null) firstAmoOff = relOff;
+                      if (t === '#AMG' && firstAmgOff === null) firstAmgOff = relOff;
                       if (t === '#AMB') needsDeepProbe = true;
                     }
                   }
@@ -431,18 +543,44 @@ export function StageExplorerTab({
               for (const t of probed.tags) tagSet.add(t);
             }
 
+            const has3d = tagSet.has('#AMO') || tagSet.has('#AMG');
+            let role: BudokaiAssetRole | 'none' = 'none';
+            let nodeCount = 0;
+            if (has3d) {
+              if (firstAmoOff !== null) {
+                const info = await readRoleFromAmo(absBase, entry.size, firstAmoOff);
+                role = info.role;
+                nodeCount = info.nodeCount;
+              } else if (firstAmgOff !== null) {
+                const info = await readRoleFromAmg(absBase, entry.size, firstAmgOff);
+                role = info.role;
+                nodeCount = info.nodeCount;
+              } else {
+                role = entry.size >= 180 * 1024 ? 'stage' : 'object';
+              }
+            }
+
             localMap[entry.index] = {
-              has3d: tagSet.has('#AMO') || tagSet.has('#AMG'),
+              has3d,
               hasTex: tagSet.has('#AMT'),
               hasFx:
                 tagSet.has('#AME') ||
                 tagSet.has('#AMA') ||
                 tagSet.has('#AMN') ||
                 tagSet.has('#AMS'),
+              role,
+              nodeCount,
               tags: Array.from(tagSet).sort(),
             };
           } catch {
-            localMap[entry.index] = { has3d: false, hasTex: false, hasFx: false, tags: [] };
+            localMap[entry.index] = {
+              has3d: false,
+              hasTex: false,
+              hasFx: false,
+              role: 'none',
+              nodeCount: 0,
+              tags: [],
+            };
           }
         }
 
@@ -461,23 +599,36 @@ export function StageExplorerTab({
     };
   }, [step, scanCategory, parsedIso, activeScanArchive, scanSummary.visual]);
 
-  const verified3dCount = useMemo(
-    () => scanSummary.visual.filter((e) => ambProbeMap[e.index]?.has3d).length,
-    [scanSummary.visual, ambProbeMap],
-  );
+  const roleCounts = useMemo(() => {
+    let verified = 0;
+    let character = 0;
+    let stage = 0;
+    let object = 0;
+    for (const e of scanSummary.visual) {
+      const info = ambProbeMap[e.index];
+      if (!info?.has3d) continue;
+      verified += 1;
+      if (info.role === 'character') character += 1;
+      else if (info.role === 'stage') stage += 1;
+      else object += 1;
+    }
+    return { verified, character, stage, object };
+  }, [scanSummary.visual, ambProbeMap]);
 
   const filteredScanItems = useMemo(() => {
     const bucket = scanSummary[scanCategory];
     const q = scanQuery.trim().toLowerCase();
     return bucket.filter((e) => {
       if (q && !e.name.toLowerCase().includes(q) && !String(e.index).includes(q)) return false;
-      if (scanCategory === 'visual' && onlyVerified3d) {
+      if (scanCategory === 'visual' && visualRoleFilter !== 'all') {
         const info = ambProbeMap[e.index];
-        return info ? info.has3d : e.ext === 'amo' || e.ext === 'amg';
+        if (!info?.has3d) return false;
+        if (visualRoleFilter === 'verified3d') return true;
+        return info.role === visualRoleFilter;
       }
       return true;
     });
-  }, [scanSummary, scanCategory, scanQuery, onlyVerified3d, ambProbeMap]);
+  }, [scanSummary, scanCategory, scanQuery, visualRoleFilter, ambProbeMap]);
 
   const stepOrder: FlowStep[] = ['start', 'title', 'audio', 'stages', 'scanner'];
   const handlePressStart = () => {
@@ -1412,24 +1563,40 @@ export function StageExplorerTab({
                 </div>
 
                 {scanCategory === 'visual' && (
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     {ambProbing && (
-                      <span className="font-mono text-[10px] text-[#60A5FA]">
-                        verificando 3D real: {ambProbing.done}/{ambProbing.total}…
+                      <span className="mr-1 font-mono text-[10px] text-[#60A5FA]">
+                        classificando: {ambProbing.done}/{ambProbing.total}…
                       </span>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => setOnlyVerified3d((v) => !v)}
-                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition ${
-                        onlyVerified3d
-                          ? 'border-emerald-500/60 bg-emerald-600/25 text-emerald-200'
-                          : 'border-[#263248] bg-[#161D2B] text-[#CBD5E1] hover:border-emerald-500/40'
-                      }`}
-                    >
-                      <Box className="h-3 w-3" />
-                      Só com malha 3D (#AMO/#AMG): {verified3dCount}
-                    </button>
+                    {(
+                      [
+                        ['all', `Todos (.amb/.amo)`],
+                        ['verified3d', `3D real (${roleCounts.verified})`],
+                        ['character', `Personagens (${roleCounts.character})`],
+                        ['stage', `Mapas (${roleCounts.stage})`],
+                        ['object', `Objetos (${roleCounts.object})`],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setVisualRoleFilter(id)}
+                        className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition ${
+                          visualRoleFilter === id
+                            ? id === 'character'
+                              ? 'border-emerald-500/60 bg-emerald-600/25 text-emerald-200'
+                              : id === 'stage'
+                                ? 'border-sky-500/60 bg-sky-600/25 text-sky-200'
+                                : id === 'object'
+                                  ? 'border-violet-500/60 bg-violet-600/25 text-violet-200'
+                                  : 'border-[#3B82F6] bg-[#2563EB] text-white'
+                            : 'border-[#263248] bg-[#161D2B] text-[#CBD5E1] hover:border-[#3B82F6]/60'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
                   </div>
                 )}
               </div>
@@ -1440,6 +1607,7 @@ export function StageExplorerTab({
                   const probe = ambProbeMap[entry.index];
                   const confirmed3d =
                     entry.ext === 'amo' || entry.ext === 'amg' || probe?.has3d === true;
+                  const role = probe?.role ?? 'none';
                   const texOnly =
                     probe?.has3d === false && (probe.hasTex || entry.ext === 'amt');
                   const fxOnly =
@@ -1460,9 +1628,13 @@ export function StageExplorerTab({
                     <div
                       key={entry.index}
                       className={`flex items-center justify-between gap-1 rounded border px-2 py-1.5 font-mono text-[11px] ${
-                        confirmed3d
+                        role === 'character'
                           ? 'border-emerald-500/35 bg-[#0B1412] text-[#E6ECF5]'
-                          : 'border-[#1E2636] bg-[#0B0E14] text-[#CBD5E1]'
+                          : role === 'stage'
+                            ? 'border-sky-500/35 bg-[#0B121B] text-[#E6ECF5]'
+                            : confirmed3d
+                              ? 'border-violet-500/30 bg-[#100E19] text-[#E6ECF5]'
+                              : 'border-[#1E2636] bg-[#0B0E14] text-[#CBD5E1]'
                       }`}
                     >
                       <button
@@ -1483,9 +1655,19 @@ export function StageExplorerTab({
                           })();
                         }}
                         className="flex min-w-0 flex-1 items-center gap-1 text-left hover:text-white"
-                        title={`${entry.name} (${formatBytes(entry.size)})${probe?.tags.length ? ` • ${probe.tags.join(' ')}` : ''}`}
+                        title={`${entry.name} (${formatBytes(entry.size)})${probe?.nodeCount ? ` • ${probe.nodeCount} nós` : ''}${probe?.tags.length ? ` • ${probe.tags.join(' ')}` : ''}`}
                       >
-                        {confirmed3d && <Box className="h-3 w-3 shrink-0 text-emerald-400" />}
+                        {confirmed3d && (
+                          <Box
+                            className={`h-3 w-3 shrink-0 ${
+                              role === 'stage'
+                                ? 'text-sky-400'
+                                : role === 'character'
+                                  ? 'text-emerald-400'
+                                  : 'text-violet-400'
+                            }`}
+                          />
+                        )}
                         {!confirmed3d && texOnly && (
                           <ImageIcon className="h-3 w-3 shrink-0 text-cyan-400" />
                         )}
@@ -1515,10 +1697,16 @@ export function StageExplorerTab({
                               );
                             })();
                           }}
-                          className="shrink-0 rounded bg-emerald-600/30 px-1.5 py-0.5 text-[10px] font-sans font-semibold text-emerald-200 hover:bg-emerald-600/50"
-                          title={`Converter e abrir ${entry.name} direto no Estúdio 3D`}
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-sans font-semibold ${
+                            role === 'stage'
+                              ? 'bg-sky-600/30 text-sky-200 hover:bg-sky-600/50'
+                              : role === 'character'
+                                ? 'bg-emerald-600/30 text-emerald-200 hover:bg-emerald-600/50'
+                                : 'bg-violet-600/30 text-violet-200 hover:bg-violet-600/50'
+                          }`}
+                          title={`Abrir ${entry.name} direto no Estúdio 3D`}
                         >
-                          3D
+                          {role === 'stage' ? 'Mapa' : role === 'character' ? 'Pers.' : '3D'}
                         </button>
                       ) : texOnly ? (
                         <span

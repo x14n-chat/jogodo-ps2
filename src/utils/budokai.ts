@@ -4,6 +4,8 @@ import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 
 export type BudokaiRootFormat = 'AMB' | 'AMO' | 'AMG' | 'AMT' | 'UNKNOWN';
 
+export type BudokaiAssetRole = 'character' | 'stage' | 'object';
+
 export interface DecodedAmtTexture {
   index: number;
   id: number;
@@ -15,6 +17,9 @@ export interface DecodedAmtTexture {
   rgba: Uint8ClampedArray;
   dataUrl: string;
   isToonRamp: boolean;
+  hasColor: boolean;
+  hasAlphaCutout: boolean;
+  avgLuma: number;
 }
 
 export interface BudokaiSubmesh {
@@ -294,6 +299,32 @@ function decodeAmtBlock(
       continue;
     }
 
+    // Analyze real color saturation, luminance, and alpha cutout presence
+    let chromaPixels = 0;
+    let transparentPixels = 0;
+    let opaquePixels = 0;
+    let lumaSum = 0;
+    const step = Math.max(1, Math.floor(totalPixels / 4096));
+    let sampled = 0;
+    for (let idx = 0; idx < totalPixels; idx += step) {
+      const p = idx * 4;
+      const r = rgba[p];
+      const g = rgba[p + 1];
+      const b = rgba[p + 2];
+      const a = rgba[p + 3];
+      const mx = Math.max(r, g, b);
+      const mn = Math.min(r, g, b);
+      if (mx - mn >= 20) chromaPixels += 1;
+      if (a < 120) transparentPixels += 1;
+      else opaquePixels += 1;
+      lumaSum += 0.299 * r + 0.587 * g + 0.114 * b;
+      sampled += 1;
+    }
+    const hasColor = sampled > 0 && chromaPixels / sampled >= 0.015;
+    const hasAlphaCutout =
+      sampled > 0 && transparentPixels > 0 && opaquePixels > 0 && transparentPixels / sampled >= 0.02;
+    const avgLuma = sampled > 0 ? lumaSum / sampled : 0;
+
     const dataUrl = rgbaToDataUrl(rgba, width, height);
     textures.push({
       index: i,
@@ -306,6 +337,9 @@ function decodeAmtBlock(
       rgba,
       dataUrl,
       isToonRamp,
+      hasColor,
+      hasAlphaCutout,
+      avgLuma,
     });
   }
 
@@ -990,16 +1024,56 @@ export function parseBudokaiAsset(
   };
 }
 
+const CHAR_BONE_RE =
+  /(HEAD|BODY|WAIST|HIP|CHEST|SPINE|SHOULDER|ARM|HAND|LEG|FOOT|NECK|HAIR|CAPE|EYE|FACE|MOUTH|JAW|SKIRT|TAIL|ELBOW|KNEE|WRIST|THIGH|SHIN|FINGER|BROW|EAR|NOSE|MANTLE|BELT|GLOVE|BOOT|PELVIS|TORSO)/i;
+const STAGE_NODE_RE =
+  /(^STG|_STG|STAGE|^MAP|_MAP|GROUND|FLOOR|SKY|WALL|ROCK|TREE|WATER|CLOUD|RING|ARENA|LAND|HOUSE|HILL|SEA|CLIFF|PILLAR|GRASS|DESERT|NAMEK|ROOF|FIELD|CITY|ROAD|BRIDGE|SUN|MOON|MTN|MOUNT|ISLAND|PLANET|KAI|CHAMBER|BUSH|FENCE|LAMP|BUILDING|TOWER)/i;
+
+/**
+ * Classifies a real #AMB/#AMO/#AMG asset as character, stage/arena, or generic object
+ * strictly from its real #AMG node/bone table and container size.
+ */
+export function classifyBudokaiRole(
+  nodeNames: string[],
+  nodeCount: number,
+  fileSize: number,
+): BudokaiAssetRole {
+  let charHits = 0;
+  let stageHits = 0;
+  for (const raw of nodeNames) {
+    const n = raw.trim();
+    if (!n || /^node_\d+$/i.test(n)) continue;
+    if (CHAR_BONE_RE.test(n)) charHits += 1;
+    if (STAGE_NODE_RE.test(n)) stageHits += 1;
+  }
+  if (stageHits >= 2 && stageHits >= charHits) return 'stage';
+  if (charHits >= 2) return 'character';
+  if (stageHits >= 1 && nodeCount <= 12) return 'stage';
+  if (charHits >= 1) return 'character';
+  if (nodeCount >= 14) return 'character';
+  if (nodeCount > 0 && nodeCount <= 6 && fileSize >= 180 * 1024) return 'stage';
+  return 'object';
+}
+
+export interface BudokaiBuildOptions {
+  colorMode?: 'auto' | 'textured' | 'colored' | 'clay';
+  frontSideOnly?: boolean;
+}
+
 export function buildThreeGroupFromBudokai(
   asset: ParsedBudokaiAsset,
   selectedAmgIndices?: number[],
+  renderOpts: BudokaiBuildOptions = {},
 ): THREE.Group {
   const root = new THREE.Group();
   root.name = asset.sourceName.replace(/\.[^.]+$/, '') || 'budokai_model';
 
   // Pre-build CanvasTextures for each decoded #AMT texture
   const texMap = new Map<number, THREE.CanvasTexture>();
+  const texMetaMap = new Map<number, DecodedAmtTexture>();
   for (const t of asset.textures) {
+    texMetaMap.set(t.index, t);
+    if (t.isToonRamp) continue; // never use black/grey toon shading ramps as diffuse albedo
     const canvas = document.createElement('canvas');
     canvas.width = t.width;
     canvas.height = t.height;
@@ -1016,16 +1090,27 @@ export function buildThreeGroupFromBudokai(
     }
   }
 
+  const hasAnyColorTex = asset.textures.some((t) => !t.isToonRamp && t.hasColor);
+  const requestedMode = renderOpts.colorMode ?? 'auto';
+  const effectiveMode: 'textured' | 'colored' | 'clay' =
+    requestedMode === 'auto'
+      ? hasAnyColorTex
+        ? 'textured'
+        : 'colored'
+      : requestedMode;
+
   const wanted =
     selectedAmgIndices && selectedAmgIndices.length > 0
       ? new Set(selectedAmgIndices)
       : new Set(asset.amgSlots.slice(0, 1).map((s) => s.index));
 
-  // Fallback palette colors for untextured standalone #AMO files
-  const fallbackColors = [
-    0x60a5fa, 0xf97316, 0x34d399, 0xfbbf24, 0xc084fc, 0xf87171, 0x38bdf8, 0xa3e635,
+  // Rich distinct palette for Colored mode / untextured or greyscale PS2 models
+  const partPalette = [
+    0x60a5fa, 0xf472b6, 0xfbbf24, 0x34d399, 0xa78bfa, 0xf97316, 0x38bdf8, 0xf87171,
+    0x4ade80, 0xe879f9, 0xfacc15, 0x2dd4bf, 0x818cf8, 0xfb923c, 0x22d3ee, 0xa3e635,
   ];
 
+  let colorIdx = 0;
   for (const slot of asset.amgSlots) {
     if (!wanted.has(slot.index)) continue;
 
@@ -1039,20 +1124,43 @@ export function buildThreeGroupFromBudokai(
       geo.setAttribute('uv', new THREE.BufferAttribute(sub.uvs.slice(), 2));
       geo.computeBoundingSphere();
 
-      const mapTex = sub.diffuseTexIndex !== null ? texMap.get(sub.diffuseTexIndex) ?? null : null;
+      const rawMeta =
+        sub.diffuseTexIndex !== null ? texMetaMap.get(sub.diffuseTexIndex) ?? null : null;
+      const ps2Tex =
+        sub.diffuseTexIndex !== null && rawMeta && !rawMeta.isToonRamp
+          ? texMap.get(sub.diffuseTexIndex) ?? null
+          : null;
+      const distinctColor = partPalette[colorIdx % partPalette.length];
+      colorIdx += 1;
+
+      const usePs2Tex = effectiveMode === 'textured' && ps2Tex !== null;
+      const useCutout = Boolean(usePs2Tex && rawMeta?.hasAlphaCutout);
+
       const mat = new THREE.MeshStandardMaterial({
-        name: mapTex && sub.diffuseTexIndex !== null ? `mat_tex_${sub.diffuseTexIndex}` : `mat_${sub.name}`,
-        map: mapTex,
-        color: mapTex
-          ? 0xffffff
-          : fallbackColors[sub.submeshIndex % fallbackColors.length],
-        roughness: 0.65,
-        metalness: 0.05,
-        side: THREE.DoubleSide,
+        name:
+          usePs2Tex && sub.diffuseTexIndex !== null
+            ? `mat_tex_${sub.diffuseTexIndex}`
+            : `mat_${sub.name}`,
+        map: usePs2Tex ? ps2Tex : null,
+        color:
+          effectiveMode === 'clay'
+            ? 0xd6dde8
+            : usePs2Tex
+              ? 0xffffff
+              : distinctColor,
+        roughness: effectiveMode === 'clay' ? 0.85 : 0.78,
+        metalness: 0.0,
+        alphaTest: useCutout ? 0.35 : 0,
+        transparent: useCutout,
+        side: renderOpts.frontSideOnly ? THREE.FrontSide : THREE.DoubleSide,
       });
 
       const mesh = new THREE.Mesh(geo, mat);
       mesh.name = sub.name;
+      // Store alternate visual states so Studio 3D can toggle Colorido / Textura PS2 / Argila live
+      mesh.userData.ps2Texture = ps2Tex;
+      mesh.userData.ps2Cutout = Boolean(rawMeta?.hasAlphaCutout);
+      mesh.userData.partColorHex = distinctColor;
       slotGroup.add(mesh);
     }
 
@@ -1077,6 +1185,11 @@ export function buildThreeGroupFromBudokai(
     }
   }
 
+  root.userData.ps2EffectiveColorMode = effectiveMode;
+  root.userData.ps2HasColorTex = hasAnyColorTex;
+  root.userData.ps2TexCount = asset.textures.length;
+  root.userData.ps2ColorTexCount = asset.textures.filter((t) => !t.isToonRamp && t.hasColor).length;
+  root.userData.ps2AmgSlotCount = asset.amgSlots.length;
   return root;
 }
 

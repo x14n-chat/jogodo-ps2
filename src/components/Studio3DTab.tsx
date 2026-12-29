@@ -7,6 +7,7 @@ import {
 } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
@@ -19,17 +20,27 @@ import {
   Camera,
   ChevronDown,
   ChevronUp,
+  Copy,
   Download,
   Eye,
   EyeOff,
   Image as ImageIcon,
+  Maximize2,
+  Move,
+  Palette,
   Pause,
   Play,
+  Plus,
   RotateCcw,
+  RotateCw,
   Sun,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { buildThreeGroupFromBudokai, parseBudokaiAsset } from '../utils/budokai.ts';
+
+type ColorMode = 'colored' | 'textured' | 'clay';
+type GizmoMode = 'translate' | 'rotate' | 'scale';
 
 type DockTab = 'general' | 'parts' | 'transform' | 'animation' | 'guide';
 type LightingPreset = 'studio' | 'day' | 'contrast';
@@ -155,10 +166,15 @@ export function Studio3DTab({
 }: Studio3DTabProps = {}) {
   const mountRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const extraFileInputRef = useRef<HTMLInputElement>(null);
   const textureInputRef = useRef<HTMLInputElement>(null);
 
   const sceneApiRef = useRef<{
     setModel: (model: THREE.Object3D, label: string, clips?: THREE.AnimationClip[]) => void;
+    addExtraModel: (obj: THREE.Object3D, label: string) => void;
+    addPrimitive: (kind: 'box' | 'sphere' | 'cylinder' | 'plane') => void;
+    duplicateSelectedPart: () => void;
+    deleteSelectedPart: () => void;
     selectPart: (uuid: string | null) => void;
     togglePartVisible: (uuid: string) => void;
     updatePartTransform: (patch: Partial<Pick<PartTransform, 'px' | 'py' | 'pz' | 'rx' | 'ry' | 'rz' | 'scale' | 'wireframe' | 'visible'>>) => void;
@@ -169,6 +185,8 @@ export function Studio3DTab({
     resetSelectedPart: () => void;
     setGlobalScale: (s: number) => void;
     setGlobalWireframe: (enabled: boolean) => void;
+    setColorMode: (mode: ColorMode) => void;
+    setGizmoMode: (mode: GizmoMode) => void;
     setLightingPreset: (preset: LightingPreset) => void;
     goCameraPreset: (preset: CameraPreset) => void;
     setClipIndex: (idx: number) => void;
@@ -183,7 +201,7 @@ export function Studio3DTab({
 
   const [hasModel, setHasModel] = useState(false);
   const [modelName, setModelName] = useState<string>('');
-  const [statsText, setStatsText] = useState<string>('Carregue .glb, .gltf ou .obj (+ .mtl)');
+  const [statsText, setStatsText] = useState<string>('Carregue .amb/.amo, .glb, .gltf ou .obj (+ .mtl)');
   const [status, setStatus] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
 
@@ -194,6 +212,20 @@ export function Studio3DTab({
   const [globalScale, setGlobalScale] = useState(1);
   const [globalWire, setGlobalWire] = useState(false);
   const [lighting, setLighting] = useState<LightingPreset>('studio');
+  const [colorMode, setColorMode] = useState<ColorMode>('colored');
+  const [gizmoMode, setGizmoMode] = useState<GizmoMode>('translate');
+
+  // PS2 decode diagnostics & live options for active externalModel
+  const [ps2Info, setPs2Info] = useState<{
+    texCount: number;
+    colorTexCount: number;
+    amgSlotCount: number;
+  } | null>(null);
+  const [ps2AmgSlot, setPs2AmgSlot] = useState<number>(0);
+  const [ps2FlipV, setPs2FlipV] = useState<boolean>(false);
+  const [ps2Csm1, setPs2Csm1] = useState<boolean>(false);
+  const [ps2NibbleSwap, setPs2NibbleSwap] = useState<boolean>(false);
+  const [ps2FrontOnly, setPs2FrontOnly] = useState<boolean>(false);
 
   const [parts, setParts] = useState<PartItem[]>([]);
   const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
@@ -243,10 +275,18 @@ export function Studio3DTab({
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.08;
 
-    const hemiLight = new THREE.HemisphereLight(0xcfe0ff, 0x1e2433, 1.1);
+    const transformControls = new TransformControls(camera, renderer.domElement);
+    transformControls.setMode('translate');
+    transformControls.setSize(0.75);
+    const gizmoHelper = transformControls.getHelper();
+    scene.add(gizmoHelper);
+    let gizmoDragging = false;
+    let lastGizmoDragEnd = 0;
+
+    const hemiLight = new THREE.HemisphereLight(0xdcebff, 0x2b3347, 1.35);
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xfff1dc, 1.8);
+    const keyLight = new THREE.DirectionalLight(0xfff4e2, 2.0);
     keyLight.position.set(5, 8, 6);
     if (!isSoftwareGl) {
       keyLight.castShadow = true;
@@ -465,22 +505,41 @@ export function Studio3DTab({
       if (mesh) {
         selectionBox = new THREE.BoxHelper(mesh, 0x3b82f6);
         scene.add(selectionBox);
+        transformControls.attach(mesh);
         setSelectedPartId(mesh.uuid);
         syncSelectedTransformUi(mesh);
       } else {
+        transformControls.detach();
         setSelectedPartId(null);
         setSelectedTransform(null);
       }
       requestRender();
     };
 
-    // Raycast click-to-select (distinguish click from orbit drag)
+    const onDraggingChanged = (ev: { value: unknown }) => {
+      gizmoDragging = Boolean(ev.value);
+      controls.enabled = !gizmoDragging;
+      if (!gizmoDragging) {
+        lastGizmoDragEnd = performance.now();
+      }
+      requestRender();
+    };
+    const onObjectChange = () => {
+      updateSelectionBox();
+      if (selectedMesh) syncSelectedTransformUi(selectedMesh);
+      requestRender();
+    };
+    transformControls.addEventListener('dragging-changed', onDraggingChanged);
+    transformControls.addEventListener('objectChange', onObjectChange);
+
+    // Raycast click-to-select (distinguish click from orbit/gizmo drag)
     const raycaster = new THREE.Raycaster();
     let pointerDownPos = { x: 0, y: 0 };
     const onPointerDown = (ev: PointerEvent) => {
       pointerDownPos = { x: ev.clientX, y: ev.clientY };
     };
     const onPointerUp = (ev: PointerEvent) => {
+      if (gizmoDragging || performance.now() - lastGizmoDragEnd < 180) return;
       const moved = Math.hypot(ev.clientX - pointerDownPos.x, ev.clientY - pointerDownPos.y);
       if (moved > 5 || !currentModel) return;
       const rect = renderer.domElement.getBoundingClientRect();
@@ -499,6 +558,26 @@ export function Studio3DTab({
     };
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement) return;
+      if (ev.key === 'g' || ev.key === 'G') {
+        transformControls.setMode('translate');
+        setGizmoMode('translate');
+        requestRender();
+      } else if (ev.key === 'r' || ev.key === 'R') {
+        transformControls.setMode('rotate');
+        setGizmoMode('rotate');
+        requestRender();
+      } else if (ev.key === 's' || ev.key === 'S') {
+        transformControls.setMode('scale');
+        setGizmoMode('scale');
+        requestRender();
+      } else if (ev.key === 'Escape') {
+        setSelection(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
 
     const frameObject = (obj: THREE.Object3D, preset: CameraPreset = 'iso', smooth = false) => {
       _box.setFromObject(obj);
@@ -673,7 +752,158 @@ export function Studio3DTab({
         setGlobalScale(1);
         setGlobalWire(false);
         setError(null);
-        setStatus(`"${label}" carregado. Clique em qualquer parte do modelo para editar.`);
+        setStatus(`"${label}" carregado. Clique em qualquer parte para mover com as setas 3D (G/R/S).`);
+        requestRender();
+      },
+      addExtraModel(obj: THREE.Object3D, label: string) {
+        if (!currentModel) {
+          this.setModel(obj, label);
+          return;
+        }
+        const wrapper = new THREE.Group();
+        wrapper.name = label.replace(/\.[^.]+$/, '') || 'extra';
+        wrapper.add(obj);
+        // Place neatly beside existing model
+        wrapper.position.set(1.8, 0, 0);
+        currentModel.add(wrapper);
+        let firstMesh: THREE.Mesh | null = null;
+        let totalTris = 0;
+        wrapper.traverse((child) => {
+          const mesh = child as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          if (!firstMesh) firstMesh = mesh;
+          meshList.push(mesh);
+          originalTransforms.set(mesh.uuid, {
+            pos: mesh.position.clone(),
+            rot: mesh.rotation.clone(),
+            scale: mesh.scale.clone(),
+          });
+          eachMaterial(mesh, (mat) => {
+            if (!originalMaterials.has(mat)) {
+              const std = mat as THREE.MeshStandardMaterial;
+              originalMaterials.set(mat, {
+                color: std.color ? std.color.clone() : null,
+                map: std.map ?? null,
+                wireframe: Boolean(std.wireframe),
+              });
+            }
+          });
+        });
+        for (const m of meshList) totalTris += getMeshTris(m);
+        syncPartsUi();
+        setStatsText(`${meshList.length} parte(s) • ${totalTris.toLocaleString('pt-BR')} triângulos`);
+        if (firstMesh) {
+          setSelection(firstMesh);
+          setDockTab('transform');
+        }
+        setStatus(`"${label}" adicionado à cena! Arraste as setas 3D para posicionar.`);
+        requestRender();
+      },
+      addPrimitive(kind: 'box' | 'sphere' | 'cylinder' | 'plane') {
+        if (!currentModel) {
+          const root = new THREE.Group();
+          root.name = 'cena_custom';
+          this.setModel(root, 'Cena livre');
+        }
+        if (!currentModel) return;
+        let geo: THREE.BufferGeometry;
+        let label = 'Objeto';
+        let color = 0x38bdf8;
+        if (kind === 'box') {
+          geo = new THREE.BoxGeometry(0.8, 0.8, 0.8);
+          label = 'Cubo';
+          color = 0x60a5fa;
+        } else if (kind === 'sphere') {
+          geo = new THREE.SphereGeometry(0.45, 24, 16);
+          label = 'Esfera';
+          color = 0xf472b6;
+        } else if (kind === 'cylinder') {
+          geo = new THREE.CylinderGeometry(0.35, 0.35, 0.9, 20);
+          label = 'Cilindro';
+          color = 0x34d399;
+        } else {
+          geo = new THREE.PlaneGeometry(5, 5);
+          geo.rotateX(-Math.PI / 2);
+          label = 'Chão';
+          color = 0x475569;
+        }
+        const mat = new THREE.MeshStandardMaterial({
+          color,
+          roughness: 0.72,
+          metalness: 0.0,
+          side: kind === 'plane' ? THREE.DoubleSide : THREE.FrontSide,
+        });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.name = `${label}_${meshList.length + 1}`;
+        mesh.position.set(kind === 'plane' ? 0 : 1.5, kind === 'plane' ? 0 : 0.45, 0);
+        mesh.userData.partColorHex = color;
+        currentModel.add(mesh);
+        meshList.push(mesh);
+        originalTransforms.set(mesh.uuid, {
+          pos: mesh.position.clone(),
+          rot: mesh.rotation.clone(),
+          scale: mesh.scale.clone(),
+        });
+        originalMaterials.set(mat, { color: mat.color.clone(), map: null, wireframe: false });
+        let totalTris = 0;
+        for (const m of meshList) totalTris += getMeshTris(m);
+        syncPartsUi();
+        setHasModel(true);
+        setStatsText(`${meshList.length} parte(s) • ${totalTris.toLocaleString('pt-BR')} triângulos`);
+        setSelection(mesh);
+        setDockOpen(true);
+        setDockTab('transform');
+        setStatus(`${label} adicionado! Arraste as setas 3D para posicionar.`);
+        requestRender();
+      },
+      duplicateSelectedPart() {
+        if (!selectedMesh || !selectedMesh.parent) return;
+        const clone = selectedMesh.clone();
+        clone.geometry = selectedMesh.geometry.clone();
+        clone.material = Array.isArray(selectedMesh.material)
+          ? selectedMesh.material.map((m) => m.clone())
+          : selectedMesh.material.clone();
+        clone.name = `${selectedMesh.name || 'parte'}_copia`;
+        clone.position.x += 0.5;
+        selectedMesh.parent.add(clone);
+        meshList.push(clone);
+        originalTransforms.set(clone.uuid, {
+          pos: clone.position.clone(),
+          rot: clone.rotation.clone(),
+          scale: clone.scale.clone(),
+        });
+        eachMaterial(clone, (mat) => {
+          const std = mat as THREE.MeshStandardMaterial;
+          originalMaterials.set(mat, {
+            color: std.color ? std.color.clone() : null,
+            map: std.map ?? null,
+            wireframe: Boolean(std.wireframe),
+          });
+        });
+        let totalTris = 0;
+        for (const m of meshList) totalTris += getMeshTris(m);
+        syncPartsUi();
+        setStatsText(`${meshList.length} parte(s) • ${totalTris.toLocaleString('pt-BR')} triângulos`);
+        setSelection(clone);
+        setStatus(`"${clone.name}" duplicado.`);
+        requestRender();
+      },
+      deleteSelectedPart() {
+        if (!selectedMesh || !selectedMesh.parent) return;
+        const target = selectedMesh;
+        const parent = target.parent;
+        if (!parent) return;
+        const name = target.name;
+        setSelection(null);
+        parent.remove(target);
+        disposeObjectTree(target);
+        meshList = meshList.filter((m) => m !== target);
+        originalTransforms.delete(target.uuid);
+        let totalTris = 0;
+        for (const m of meshList) totalTris += getMeshTris(m);
+        syncPartsUi();
+        setStatsText(`${meshList.length} parte(s) • ${totalTris.toLocaleString('pt-BR')} triângulos`);
+        setStatus(`"${name}" removido da cena.`);
         requestRender();
       },
       selectPart(uuid: string | null) {
@@ -824,6 +1054,68 @@ export function Studio3DTab({
         if (selectedMesh) syncSelectedTransformUi(selectedMesh);
         requestRender();
       },
+      setColorMode(mode: ColorMode) {
+        setColorMode(mode);
+        if (!currentModel) return;
+        for (const mesh of meshList) {
+          eachMaterial(mesh, (mat) => {
+            const std = mat as THREE.MeshStandardMaterial;
+            const orig = originalMaterials.get(mat);
+            const ps2Tex = mesh.userData.ps2Texture as THREE.Texture | null | undefined;
+            const ps2Cutout = Boolean(mesh.userData.ps2Cutout);
+            const partColorHex =
+              typeof mesh.userData.partColorHex === 'number'
+                ? mesh.userData.partColorHex
+                : undefined;
+
+            if (mode === 'textured') {
+              const targetMap = ps2Tex ?? orig?.map ?? null;
+              std.map = targetMap;
+              if (targetMap) {
+                std.color.setHex(0xffffff);
+                std.alphaTest = ps2Cutout ? 0.35 : 0;
+                std.transparent = ps2Cutout;
+              } else if (partColorHex !== undefined) {
+                std.color.setHex(partColorHex);
+                std.alphaTest = 0;
+                std.transparent = false;
+              } else if (orig?.color) {
+                std.color.copy(orig.color);
+              }
+              std.roughness = 0.78;
+            } else if (mode === 'colored') {
+              std.map = null;
+              std.alphaTest = 0;
+              std.transparent = false;
+              if (partColorHex !== undefined) {
+                std.color.setHex(partColorHex);
+              } else {
+                const idx = meshList.indexOf(mesh);
+                const palette = [
+                  0x60a5fa, 0xf472b6, 0xfbbf24, 0x34d399, 0xa78bfa, 0xf97316, 0x38bdf8, 0xf87171,
+                ];
+                std.color.setHex(palette[Math.max(0, idx) % palette.length]);
+              }
+              std.roughness = 0.76;
+            } else {
+              std.map = null;
+              std.alphaTest = 0;
+              std.transparent = false;
+              std.color.setHex(0xd6dde8);
+              std.roughness = 0.85;
+            }
+            std.metalness = 0.0;
+            std.needsUpdate = true;
+          });
+        }
+        if (selectedMesh) syncSelectedTransformUi(selectedMesh);
+        requestRender();
+      },
+      setGizmoMode(mode: GizmoMode) {
+        transformControls.setMode(mode);
+        setGizmoMode(mode);
+        requestRender();
+      },
       setLightingPreset: applyLightingPreset,
       goCameraPreset(preset: CameraPreset) {
         if (!currentModel) return;
@@ -936,7 +1228,13 @@ export function Studio3DTab({
       disposed = true;
       window.cancelAnimationFrame(frameId);
       window.clearTimeout(frameId);
+      window.removeEventListener('keydown', onKeyDown);
       observer.disconnect();
+      transformControls.removeEventListener('dragging-changed', onDraggingChanged);
+      transformControls.removeEventListener('objectChange', onObjectChange);
+      transformControls.detach();
+      transformControls.dispose();
+      scene.remove(gizmoHelper);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       controls.removeEventListener('change', requestRender);
@@ -952,23 +1250,42 @@ export function Studio3DTab({
     };
   }, []);
 
+  // Reset per-model PS2 controls when a brand-new externalModel arrives
+  const lastExtReqRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!externalModel || lastExtReqRef.current === externalModel.requestId) return;
+    lastExtReqRef.current = externalModel.requestId;
+    setPs2AmgSlot(externalModel.selectedAmgIndices?.[0] ?? 0);
+    setPs2FlipV(false);
+    setPs2Csm1(false);
+    setPs2NibbleSwap(false);
+    setPs2FrontOnly(false);
+  }, [externalModel]);
+
   // Mount models sent straight from Conversor PS2 / Fases & Etapas (rebuild fresh so tab switches never show disposed geometry)
   useEffect(() => {
     if (!externalModel || !sceneApiRef.current) return;
     setError(null);
     setStatus(`Convertendo ${externalModel.name}…`);
     try {
-      const base = parseBudokaiAsset(externalModel.bytes, externalModel.name);
+      const decodeOpts = {
+        flipV: ps2FlipV,
+        csm1Unswizzle8bpp: ps2Csm1,
+        nibbleSwap4bpp: ps2NibbleSwap,
+      };
+      const base = parseBudokaiAsset(externalModel.bytes, externalModel.name, decodeOpts);
       const parsed =
         externalModel.amtBytes && base.textures.length === 0
           ? {
               ...base,
-              textures: parseBudokaiAsset(externalModel.amtBytes, 'texturas.amt').textures,
+              textures: parseBudokaiAsset(externalModel.amtBytes, 'texturas.amt', decodeOpts)
+                .textures,
               hasTextures: true,
             }
           : base;
 
       if (!parsed.hasModel) {
+        setPs2Info(null);
         setStatus('');
         setError(
           parsed.warnings[0] ??
@@ -977,15 +1294,27 @@ export function Studio3DTab({
         return;
       }
 
-      const group = buildThreeGroupFromBudokai(parsed, externalModel.selectedAmgIndices);
+      const clampedSlot = Math.min(ps2AmgSlot, Math.max(0, parsed.amgSlots.length - 1));
+      const group = buildThreeGroupFromBudokai(parsed, [clampedSlot], {
+        colorMode: 'auto',
+        frontSideOnly: ps2FrontOnly,
+      });
+      const effectiveMode = (group.userData.ps2EffectiveColorMode as ColorMode) ?? 'colored';
+      setColorMode(effectiveMode);
+      setPs2Info({
+        texCount: Number(group.userData.ps2TexCount ?? 0),
+        colorTexCount: Number(group.userData.ps2ColorTexCount ?? 0),
+        amgSlotCount: Number(group.userData.ps2AmgSlotCount ?? parsed.amgSlots.length),
+      });
       sceneApiRef.current.setModel(group, externalModel.name);
     } catch (err) {
+      setPs2Info(null);
       setStatus('');
       setError(`Erro ao abrir modelo PS2: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [externalModel]);
+  }, [externalModel, ps2AmgSlot, ps2FlipV, ps2Csm1, ps2NibbleSwap, ps2FrontOnly]);
 
-  const loadFiles = async (files: File[]) => {
+  const loadFiles = async (files: File[], appendToScene = false) => {
     const api = sceneApiRef.current;
     if (!api || files.length === 0) return;
     setError(null);
@@ -994,6 +1323,11 @@ export function Studio3DTab({
       files.find((f) => /\.(glb|gltf|obj|amb|amo|amg)$/i.test(f.name)) ?? files[0];
     const ext = (modelFile.name.split('.').pop() ?? '').toLowerCase();
     const mtlFile = files.find((f) => /\.mtl$/i.test(f.name));
+
+    const mount = (obj: THREE.Object3D, label: string, clipsArr: THREE.AnimationClip[] = []) => {
+      if (appendToScene) api.addExtraModel(obj, label);
+      else api.setModel(obj, label, clipsArr);
+    };
 
     setStatus(`Carregando ${modelFile.name}…`);
     try {
@@ -1008,15 +1342,23 @@ export function Studio3DTab({
           );
           return;
         }
-        const group = buildThreeGroupFromBudokai(parsed);
-        api.setModel(group, `${modelFile.name} (PS2)`);
+        const group = buildThreeGroupFromBudokai(parsed, undefined, { colorMode: 'auto' });
+        if (!appendToScene) {
+          setColorMode((group.userData.ps2EffectiveColorMode as ColorMode) ?? 'colored');
+          setPs2Info({
+            texCount: Number(group.userData.ps2TexCount ?? 0),
+            colorTexCount: Number(group.userData.ps2ColorTexCount ?? 0),
+            amgSlotCount: Number(group.userData.ps2AmgSlotCount ?? parsed.amgSlots.length),
+          });
+        }
+        mount(group, `${modelFile.name} (PS2)`);
       } else if (ext === 'glb' || ext === 'gltf') {
         const buf = await modelFile.arrayBuffer();
         new GLTFLoader().parse(
           buf,
           '',
           (gltf) => {
-            api.setModel(gltf.scene, modelFile.name, gltf.animations ?? []);
+            mount(gltf.scene, modelFile.name, gltf.animations ?? []);
           },
           (err) => {
             setStatus('');
@@ -1051,7 +1393,7 @@ export function Studio3DTab({
         }
 
         const obj = objLoader.parse(objText);
-        api.setModel(obj, modelFile.name);
+        mount(obj, modelFile.name);
         if (blobUrls.length > 0) {
           window.setTimeout(() => {
             for (const u of blobUrls) URL.revokeObjectURL(u);
@@ -1059,7 +1401,7 @@ export function Studio3DTab({
         }
       } else {
         setStatus('');
-        setError('Formato não suportado (use .glb, .gltf ou .obj + .mtl).');
+        setError('Formato não suportado (use .amb/.amo/.amg, .glb, .gltf ou .obj + .mtl).');
       }
     } catch (err) {
       setStatus('');
@@ -1069,7 +1411,13 @@ export function Studio3DTab({
 
   const handleFileInput = (e: ChangeEvent<HTMLInputElement>) => {
     const list = Array.from(e.target.files ?? []);
-    if (list.length > 0) void loadFiles(list);
+    if (list.length > 0) void loadFiles(list, false);
+    e.target.value = '';
+  };
+
+  const handleExtraFileInput = (e: ChangeEvent<HTMLInputElement>) => {
+    const list = Array.from(e.target.files ?? []);
+    if (list.length > 0) void loadFiles(list, true);
     e.target.value = '';
   };
 
@@ -1096,6 +1444,14 @@ export function Studio3DTab({
         multiple
         accept=".glb,.gltf,.obj,.mtl,.png,.jpg,.jpeg,.webp,.amb,.amo,.amg"
         onChange={handleFileInput}
+        className="hidden"
+      />
+      <input
+        ref={extraFileInputRef}
+        type="file"
+        multiple
+        accept=".amb,.amo,.amg,.glb,.gltf,.obj,.mtl,.png,.jpg,.jpeg,.webp"
+        onChange={handleExtraFileInput}
         className="hidden"
       />
       <input
@@ -1290,96 +1646,229 @@ export function Studio3DTab({
               {/* Dock panel body */}
               <div className="px-4 py-3">
                 {dockTab === 'general' && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-                    <div className="flex flex-wrap items-center gap-3">
-                      <label className="flex items-center gap-2 text-[#B6C2D6]">
-                        <span>Escala</span>
-                        <input
-                          type="range"
-                          min={0.1}
-                          max={5}
-                          step={0.05}
-                          value={globalScale}
-                          disabled={!hasModel}
-                          onChange={(e) => {
-                            const val = Number.parseFloat(e.target.value);
-                            setGlobalScale(val);
-                            sceneApiRef.current?.setGlobalScale(val);
-                          }}
-                          className="w-24 accent-[#3B82F6]"
-                        />
-                        <span className="w-8 font-mono text-[11px] text-[#E6ECF5]">
-                          {globalScale.toFixed(2)}
-                        </span>
-                      </label>
+                  <div className="space-y-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        {/* Color mode switcher */}
+                        <div className="flex items-center gap-1 rounded-md border border-[#263248] bg-[#0B0E14] p-0.5">
+                          <Palette className="ml-1.5 mr-0.5 h-3.5 w-3.5 text-[#7F8EA8]" />
+                          {(
+                            [
+                              ['colored', 'Colorido'],
+                              ['textured', 'Textura PS2'],
+                              ['clay', 'Argila'],
+                            ] as Array<[ColorMode, string]>
+                          ).map(([id, label]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              disabled={!hasModel}
+                              onClick={() => sceneApiRef.current?.setColorMode(id)}
+                              className={`rounded px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-40 ${
+                                colorMode === id
+                                  ? 'bg-[#2563EB] text-white'
+                                  : 'text-[#9AA8C0] hover:text-white'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
 
-                      <label className="flex cursor-pointer items-center gap-1.5 text-[#B6C2D6]">
-                        <input
-                          type="checkbox"
-                          checked={globalWire}
-                          disabled={!hasModel}
-                          onChange={(e) => {
-                            setGlobalWire(e.target.checked);
-                            sceneApiRef.current?.setGlobalWireframe(e.target.checked);
-                          }}
-                          className="accent-[#3B82F6]"
-                        />
-                        Wireframe
-                      </label>
+                        <label className="flex items-center gap-1.5 text-[#B6C2D6]">
+                          <span>Escala</span>
+                          <input
+                            type="range"
+                            min={0.1}
+                            max={5}
+                            step={0.05}
+                            value={globalScale}
+                            disabled={!hasModel}
+                            onChange={(e) => {
+                              const val = Number.parseFloat(e.target.value);
+                              setGlobalScale(val);
+                              sceneApiRef.current?.setGlobalScale(val);
+                            }}
+                            className="w-20 accent-[#3B82F6]"
+                          />
+                          <span className="w-7 font-mono text-[11px] text-[#E6ECF5]">
+                            {globalScale.toFixed(2)}
+                          </span>
+                        </label>
 
-                      <div className="flex items-center gap-1">
-                        <Sun className="mr-0.5 h-3.5 w-3.5 text-[#7F8EA8]" />
+                        <label className="flex cursor-pointer items-center gap-1 text-[#B6C2D6]">
+                          <input
+                            type="checkbox"
+                            checked={globalWire}
+                            disabled={!hasModel}
+                            onChange={(e) => {
+                              setGlobalWire(e.target.checked);
+                              sceneApiRef.current?.setGlobalWireframe(e.target.checked);
+                            }}
+                            className="accent-[#3B82F6]"
+                          />
+                          Wire
+                        </label>
+
+                        <div className="flex items-center gap-1">
+                          <Sun className="mr-0.5 h-3.5 w-3.5 text-[#7F8EA8]" />
+                          {(
+                            [
+                              ['studio', 'Estúdio'],
+                              ['day', 'Dia'],
+                              ['contrast', 'Contraste'],
+                            ] as Array<[LightingPreset, string]>
+                          ).map(([id, label]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              onClick={() => sceneApiRef.current?.setLightingPreset(id)}
+                              className={`rounded px-2 py-0.5 text-[11px] ${
+                                lighting === id
+                                  ? 'bg-[#1D4ED8] text-white'
+                                  : 'bg-[#161D2B] text-[#9AA8C0] hover:text-white'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1">
                         {(
                           [
-                            ['studio', 'Estúdio'],
-                            ['day', 'Arena Dia'],
-                            ['contrast', 'Contraste'],
-                          ] as Array<[LightingPreset, string]>
-                        ).map(([id, label]) => (
+                            ['front', 'Frente'],
+                            ['side', 'Lado'],
+                            ['back', 'Costas'],
+                            ['top', 'Cima'],
+                          ] as Array<[CameraPreset, string]>
+                        ).map(([preset, label]) => (
                           <button
-                            key={id}
+                            key={preset}
                             type="button"
-                            onClick={() => sceneApiRef.current?.setLightingPreset(id)}
-                            className={`rounded px-2 py-1 text-[11px] ${
-                              lighting === id
-                                ? 'bg-[#1D4ED8] text-white'
-                                : 'bg-[#161D2B] text-[#9AA8C0] hover:text-white'
-                            }`}
+                            disabled={!hasModel}
+                            onClick={() => sceneApiRef.current?.goCameraPreset(preset)}
+                            className="rounded border border-[#263248] bg-[#161D2B] px-2 py-0.5 text-[11px] text-[#CBD5E1] hover:border-[#3B82F6] disabled:opacity-40"
                           >
                             {label}
                           </button>
                         ))}
+                        <button
+                          type="button"
+                          disabled={!hasModel}
+                          onClick={() => sceneApiRef.current?.resetAll()}
+                          className="inline-flex items-center gap-1 rounded border border-[#263248] bg-[#161D2B] px-2 py-0.5 text-[11px] text-[#CBD5E1] hover:text-white disabled:opacity-40"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Resetar
+                        </button>
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1">
-                      {(
-                        [
-                          ['front', 'Frente'],
-                          ['side', 'Lado'],
-                          ['back', 'Costas'],
-                          ['top', 'Cima'],
-                        ] as Array<[CameraPreset, string]>
-                      ).map(([preset, label]) => (
+                    {/* Add / Place objects bar + PS2 quick-fix strip */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E2636] pt-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-[#7F8EA8]">
+                          <Plus className="h-3 w-3" /> Colocar:
+                        </span>
+                        {(
+                          [
+                            ['box', 'Cubo'],
+                            ['sphere', 'Esfera'],
+                            ['cylinder', 'Cilindro'],
+                            ['plane', 'Chão'],
+                          ] as const
+                        ).map(([kind, label]) => (
+                          <button
+                            key={kind}
+                            type="button"
+                            onClick={() => sceneApiRef.current?.addPrimitive(kind)}
+                            className="rounded border border-[#263248] bg-[#161D2B] px-2 py-0.5 text-[11px] text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white"
+                          >
+                            {label}
+                          </button>
+                        ))}
                         <button
-                          key={preset}
                           type="button"
-                          disabled={!hasModel}
-                          onClick={() => sceneApiRef.current?.goCameraPreset(preset)}
-                          className="rounded border border-[#263248] bg-[#161D2B] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#3B82F6] disabled:opacity-40"
+                          onClick={() => extraFileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-200 hover:bg-emerald-500/25"
+                          title="Adicionar outro personagem, mapa ou objeto na mesma cena"
                         >
-                          {label}
+                          <Plus className="h-3 w-3" />
+                          Outro modelo
                         </button>
-                      ))}
-                      <button
-                        type="button"
-                        disabled={!hasModel}
-                        onClick={() => sceneApiRef.current?.resetAll()}
-                        className="inline-flex items-center gap-1 rounded border border-[#263248] bg-[#161D2B] px-2 py-1 text-[11px] text-[#CBD5E1] hover:text-white disabled:opacity-40"
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        Resetar
-                      </button>
+                      </div>
+
+                      {ps2Info && externalModel && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                          <span className="font-mono text-[#7F8EA8]">
+                            #AMT:{ps2Info.texCount} ({ps2Info.colorTexCount} cor)
+                          </span>
+                          {ps2Info.amgSlotCount > 1 && (
+                            <select
+                              value={ps2AmgSlot}
+                              onChange={(e) => setPs2AmgSlot(Number(e.target.value))}
+                              className="rounded border border-[#263248] bg-[#0B0E14] px-1.5 py-0.5 font-mono text-[10px] text-[#E6ECF5]"
+                              title="Trocar slot #AMG (variações de cabeça/malha/LOD)"
+                            >
+                              {Array.from({ length: ps2Info.amgSlotCount }, (_, idx) => (
+                                <option key={idx} value={idx}>
+                                  AMG_{idx}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setPs2FlipV((v) => !v)}
+                            className={`rounded border px-1.5 py-0.5 ${
+                              ps2FlipV
+                                ? 'border-[#3B82F6] bg-[#1D4ED8]/30 text-[#93C5FD]'
+                                : 'border-[#263248] bg-[#161D2B] text-[#9AA8C0]'
+                            }`}
+                            title="Inverter coordenada V da textura (ajuda em olhos/rosto invertidos)"
+                          >
+                            UV V
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPs2Csm1((v) => !v)}
+                            className={`rounded border px-1.5 py-0.5 ${
+                              ps2Csm1
+                                ? 'border-[#3B82F6] bg-[#1D4ED8]/30 text-[#93C5FD]'
+                                : 'border-[#263248] bg-[#161D2B] text-[#9AA8C0]'
+                            }`}
+                            title="Alternar unswizzle CSM1 em texturas 8bpp"
+                          >
+                            CSM1
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPs2NibbleSwap((v) => !v)}
+                            className={`rounded border px-1.5 py-0.5 ${
+                              ps2NibbleSwap
+                                ? 'border-[#3B82F6] bg-[#1D4ED8]/30 text-[#93C5FD]'
+                                : 'border-[#263248] bg-[#161D2B] text-[#9AA8C0]'
+                            }`}
+                            title="Inverter nibbles em texturas 4bpp"
+                          >
+                            4bpp
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPs2FrontOnly((v) => !v)}
+                            className={`rounded border px-1.5 py-0.5 ${
+                              ps2FrontOnly
+                                ? 'border-[#3B82F6] bg-[#1D4ED8]/30 text-[#93C5FD]'
+                                : 'border-[#263248] bg-[#161D2B] text-[#9AA8C0]'
+                            }`}
+                            title="Esconder faces internas (ajuda se houver faixa escura/outline sobre a cabeça)"
+                          >
+                            Só frente
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1493,7 +1982,41 @@ export function Studio3DTab({
                             </label>
                           </div>
 
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {/* Interactive 3D Gizmo mode switcher */}
+                            <div className="flex items-center gap-0.5 rounded border border-[#263248] bg-[#0B0E14] p-0.5">
+                              {(
+                                [
+                                  ['translate', 'Mover (G)', Move],
+                                  ['rotate', 'Girar (R)', RotateCw],
+                                  ['scale', 'Escala (S)', Maximize2],
+                                ] as const
+                              ).map(([mode, title, Icon]) => (
+                                <button
+                                  key={mode}
+                                  type="button"
+                                  title={title}
+                                  onClick={() => sceneApiRef.current?.setGizmoMode(mode)}
+                                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium ${
+                                    gizmoMode === mode
+                                      ? 'bg-[#2563EB] text-white'
+                                      : 'text-[#9AA8C0] hover:text-white'
+                                  }`}
+                                >
+                                  <Icon className="h-3 w-3" />
+                                  {mode === 'translate' ? 'Mover' : mode === 'rotate' ? 'Girar' : 'Escala'}
+                                </button>
+                              ))}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => sceneApiRef.current?.duplicateSelectedPart()}
+                              className="inline-flex items-center gap-1 rounded border border-[#263248] bg-[#161D2B] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#3B82F6]"
+                              title="Duplicar parte selecionada"
+                            >
+                              <Copy className="h-3 w-3" />
+                              Duplicar
+                            </button>
                             <button
                               type="button"
                               onClick={() =>
@@ -1519,7 +2042,15 @@ export function Studio3DTab({
                               className="inline-flex items-center gap-1 rounded border border-[#263248] bg-[#161D2B] px-2 py-1 text-[11px] text-[#CBD5E1] hover:text-white"
                             >
                               <RotateCcw className="h-3 w-3" />
-                              Resetar parte
+                              Resetar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => sceneApiRef.current?.deleteSelectedPart()}
+                              className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                              title="Remover parte/objeto selecionado da cena"
+                            >
+                              <Trash2 className="h-3 w-3" />
                             </button>
                           </div>
                         </div>
