@@ -37,8 +37,9 @@ interface StageExplorerTabProps {
   discData: DiscOverviewResponse | null;
   onOpenAfsFromIso: (entry: IsoFileEntry) => void;
   onOpenInConverter: (name: string, bytes: Uint8Array) => void;
+  onOpenDirectInStudio: (name: string, bytes: Uint8Array) => void;
   onOpenModule: (name: string) => void;
-  onGoTab: (tab: 'iso' | 'afs' | 'converter' | 'studio' | 'overview' | 'modules' | 'cache') => void;
+  onGoTab: (tab: 'iso' | 'stages' | 'afs' | 'converter' | 'studio' | 'overview' | 'modules' | 'cache') => void;
 }
 
 function downloadBlob(blob: Blob, filename: string) {
@@ -64,6 +65,7 @@ export function StageExplorerTab({
   discData,
   onOpenAfsFromIso,
   onOpenInConverter,
+  onOpenDirectInStudio,
   onOpenModule,
   onGoTab,
 }: StageExplorerTabProps) {
@@ -89,6 +91,10 @@ export function StageExplorerTab({
   const [scanCategory, setScanCategory] = useState<AssetCategory>('visual');
   const [scanQuery, setScanQuery] = useState('');
   const [scanError, setScanError] = useState<string | null>(null);
+  const [inspectedEntry, setInspectedEntry] = useState<AfsEntry | null>(null);
+  const [inspectedScan, setInspectedScan] = useState<BlockSignatureScan | null>(null);
+  const [inspectedBytes, setInspectedBytes] = useState<Uint8Array | null>(null);
+  const [inspectedLoading, setInspectedLoading] = useState(false);
 
   // Automatically locate and index DATA_CMN.AFS whenever an ISO is loaded
   useEffect(() => {
@@ -180,6 +186,52 @@ export function StageExplorerTab({
     () => cmnEntries.find((e) => e.index === selectedStage.binIndex) ?? null,
     [cmnEntries, selectedStage],
   );
+
+  const selectedStageIs3d = Boolean(
+    selectedStageAfsEntry && ['amb', 'amo', 'amg'].includes(selectedStageAfsEntry.ext),
+  );
+  const selectedStageIsSfd = selectedStageAfsEntry?.ext === 'sfd';
+
+  const openCmnScannerWithCategory = (category: AssetCategory) => {
+    setStep('scanner');
+    setScanCategory(category);
+    setInspectedEntry(null);
+    setInspectedScan(null);
+    setInspectedBytes(null);
+    if (cmnAfsEntry && cmnEntries.length > 0 && scanArchivePath !== cmnAfsEntry.path) {
+      setScanArchivePath(cmnAfsEntry.path);
+      setScanEntries(cmnEntries);
+    } else if (cmnAfsEntry && cmnEntries.length > 0 && scanEntries.length === 0) {
+      setScanArchivePath(cmnAfsEntry.path);
+      setScanEntries(cmnEntries);
+    }
+  };
+
+  const jumpToReal3dModels = () => openCmnScannerWithCategory('visual');
+  const jumpToEffectsBlocks = () => openCmnScannerWithCategory('effects');
+
+  const inspectScannerEntry = async (entry: AfsEntry) => {
+    if (!parsedIso || !activeScanArchive) return;
+    setInspectedEntry(entry);
+    setInspectedScan(null);
+    setInspectedBytes(null);
+    setInspectedLoading(true);
+    try {
+      const cap = Math.min(entry.size, 8 * 1024 * 1024);
+      const buf = new Uint8Array(
+        await parsedIso.file
+          .slice(
+            activeScanArchive.offset + entry.offset,
+            activeScanArchive.offset + entry.offset + cap,
+          )
+          .arrayBuffer(),
+      );
+      setInspectedBytes(buf);
+      setInspectedScan(scanBlockSignatures(buf));
+    } finally {
+      setInspectedLoading(false);
+    }
+  };
 
   const isoSfdFiles = useMemo(
     () => parsedIso?.files.filter((f) => f.ext === 'sfd') ?? [],
@@ -628,9 +680,10 @@ export function StageExplorerTab({
             </div>
             <p className="mt-3 text-[10px] leading-relaxed text-[#6B7A94]">
               Os índices <code className="font-mono">#3970–#3982</code> correspondem às entradas
-              documentadas de prévia/fase em <code className="font-mono">DATA_CMN.AFS</code>.
-              Algumas edições/regiões podem deslocar índices — use a etapa{' '}
-              <strong>04. Scanner de Blocos</strong> para mapear 100% da sua ISO.
+              documentadas de prévia em <code className="font-mono">DATA_CMN.AFS</code>. Na versão{' '}
+              <strong>USA Greatest Hits</strong> elas são vídeos <code className="font-mono">.sfd</code>{' '}
+              — use a etapa <strong>04. Scanner de Blocos</strong> para explorar os modelos 3D,
+              efeitos e códigos internos reais.
             </p>
           </div>
 
@@ -648,35 +701,50 @@ export function StageExplorerTab({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {stageRawBytes && selectedStageIs3d && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenDirectInStudio(
+                        `DATA_CMN_${selectedStage.binIndex}.${selectedStageAfsEntry?.ext ?? 'amb'}`,
+                        stageRawBytes,
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+                  >
+                    <Box className="h-3.5 w-3.5" />
+                    Abrir no Estúdio 3D
+                  </button>
+                )}
+                {stageRawBytes && !selectedStageIsSfd && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenInConverter(
+                        `DATA_CMN_${selectedStage.binIndex}.${selectedStageAfsEntry?.ext ?? 'bin'}`,
+                        stageRawBytes,
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Converter 3D / PNG
+                  </button>
+                )}
                 {stageRawBytes && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onOpenInConverter(
-                          `DATA_CMN_${selectedStage.binIndex}.${selectedStageAfsEntry?.ext ?? 'bin'}`,
-                          stageRawBytes,
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
-                    >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      Converter 3D / PNG
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        downloadBlob(
-                          new Blob([stageRawBytes.slice()], { type: 'application/octet-stream' }),
-                          `${String(selectedStage.binIndex).padStart(4, '0')}.${selectedStageAfsEntry?.ext ?? 'bin'}`,
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#263248] bg-[#161D2B] px-3 py-1.5 text-xs font-medium text-[#E6ECF5] hover:border-[#3B82F6]"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      Baixar
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadBlob(
+                        new Blob([stageRawBytes.slice()], { type: 'application/octet-stream' }),
+                        `${String(selectedStage.binIndex).padStart(4, '0')}.${selectedStageAfsEntry?.ext ?? 'bin'}`,
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#263248] bg-[#161D2B] px-3 py-1.5 text-xs font-medium text-[#E6ECF5] hover:border-[#3B82F6]"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Baixar .{selectedStageAfsEntry?.ext ?? 'bin'}
+                  </button>
                 )}
                 {cmnAfsEntry && (
                   <button
@@ -754,6 +822,11 @@ export function StageExplorerTab({
                         <div className="mt-1 font-mono font-semibold text-[#60A5FA]">
                           {stageScan?.rootTag ?? '—'}
                         </div>
+                        {stageScan?.containerLabel && (
+                          <div className="mt-0.5 text-[10px] leading-tight text-[#7F8EA8]">
+                            {stageScan.containerLabel}
+                          </div>
+                        )}
                       </div>
                       <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3">
                         <div className="text-[10px] uppercase text-[#6B7A94]">Tamanho</div>
@@ -786,51 +859,94 @@ export function StageExplorerTab({
                 </div>
               ) : detailTab === 'visual' ? (
                 <div className="space-y-4 text-xs">
-                  <p className="text-[#9AA8C0]">
-                    Se esta entrada contiver blocos <code className="font-mono text-[#CBD5E1]">#AMB</code>,{' '}
-                    <code className="font-mono text-[#CBD5E1]">#AMO</code>,{' '}
-                    <code className="font-mono text-[#CBD5E1]">#AMG</code> ou{' '}
-                    <code className="font-mono text-[#CBD5E1]">#AMT</code>, o conversor extrai
-                    malhas 3D e texturas PNG diretamente para edição no{' '}
-                    <strong>Estúdio 3D</strong>.
-                  </p>
-                  {stageScan && stageScan.tagSummary.length > 0 && (
-                    <div className="flex flex-wrap gap-2">
-                      {stageScan.tagSummary.map((t) => (
-                        <span
-                          key={t.tag}
-                          className="rounded-md border border-[#263248] bg-[#0B0E14] px-2.5 py-1 font-mono text-[11px] text-[#CBD5E1]"
-                        >
-                          <strong className="text-[#60A5FA]">{t.tag}</strong> × {t.count}
-                        </span>
-                      ))}
+                  {selectedStageIsSfd ? (
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 text-amber-100">
+                      <div className="font-semibold">
+                        Esta entrada (#{selectedStage.binIndex}) é um vídeo de prévia (.SFD), não a
+                        malha 3D da arena.
+                      </div>
+                      <p className="mt-1.5 text-[11px] leading-relaxed text-amber-200/90">
+                        Na versão <span className="font-mono">USA Greatest Hits</span>, os índices{' '}
+                        <span className="font-mono">#3970–#3982</span> em{' '}
+                        <span className="font-mono">DATA_CMN.AFS</span> guardam os vídeos curtos
+                        exibidos no menu de escolha de fase (CRI Sofdec MPEG). Por isso o{' '}
+                        <strong>Estúdio 3D</strong> ficava em branco — não existe geometria 3D
+                        dentro de um arquivo <span className="font-mono">.sfd</span>.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={jumpToReal3dModels}
+                        className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#3B82F6]"
+                      >
+                        <ScanSearch className="h-3.5 w-3.5" />
+                        Ver modelos 3D reais (.amb/.amo) em DATA_CMN.AFS
+                      </button>
                     </div>
+                  ) : (
+                    <>
+                      <p className="text-[#9AA8C0]">
+                        Se esta entrada contiver blocos{' '}
+                        <code className="font-mono text-[#CBD5E1]">#AMB</code>,{' '}
+                        <code className="font-mono text-[#CBD5E1]">#AMO</code>,{' '}
+                        <code className="font-mono text-[#CBD5E1]">#AMG</code> ou{' '}
+                        <code className="font-mono text-[#CBD5E1]">#AMT</code>, o conversor extrai
+                        malhas 3D e texturas PNG diretamente para edição no{' '}
+                        <strong>Estúdio 3D</strong>.
+                      </p>
+                      {stageScan && stageScan.tagSummary.length > 0 && (
+                        <div className="flex flex-wrap gap-2">
+                          {stageScan.tagSummary.map((t) => (
+                            <span
+                              key={t.tag}
+                              className="rounded-md border border-[#263248] bg-[#0B0E14] px-2.5 py-1 font-mono text-[11px] text-[#CBD5E1]"
+                            >
+                              <strong className="text-[#60A5FA]">{t.tag}</strong> × {t.count}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap gap-2">
+                        {stageRawBytes && selectedStageIs3d && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenDirectInStudio(
+                                `DATA_CMN_${selectedStage.binIndex}.${selectedStageAfsEntry?.ext ?? 'amb'}`,
+                                stageRawBytes,
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500"
+                          >
+                            <Box className="h-3.5 w-3.5" />
+                            Converter e Abrir no Estúdio 3D
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={!stageRawBytes}
+                          onClick={() => {
+                            if (!stageRawBytes) return;
+                            onOpenInConverter(
+                              `DATA_CMN_${selectedStage.binIndex}.${selectedStageAfsEntry?.ext ?? 'bin'}`,
+                              stageRawBytes,
+                            );
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#263248] bg-[#161D2B] px-3.5 py-2 text-xs font-medium text-[#E6ECF5] hover:border-[#3B82F6] disabled:opacity-40"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          Abrir no Conversor PS2
+                        </button>
+                        <button
+                          type="button"
+                          onClick={jumpToReal3dModels}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#2563EB]/40 bg-[#1D4ED8]/15 px-3.5 py-2 text-xs font-medium text-[#93C5FD] hover:bg-[#1D4ED8]/30"
+                        >
+                          <ScanSearch className="h-3.5 w-3.5" />
+                          Listar todos os 3D reais
+                        </button>
+                      </div>
+                    </>
                   )}
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={!stageRawBytes}
-                      onClick={() => {
-                        if (!stageRawBytes) return;
-                        onOpenInConverter(
-                          `DATA_CMN_${selectedStage.binIndex}.${selectedStageAfsEntry?.ext ?? 'bin'}`,
-                          stageRawBytes,
-                        );
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
-                    >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      Abrir no Conversor PS2
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onGoTab('studio')}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#263248] bg-[#161D2B] px-3.5 py-2 text-xs font-medium text-[#E6ECF5] hover:border-[#3B82F6]"
-                    >
-                      <Box className="h-3.5 w-3.5" />
-                      Ir para Estúdio 3D
-                    </button>
-                  </div>
                 </div>
               ) : detailTab === 'effects' ? (
                 <div className="space-y-4 text-xs">
@@ -839,6 +955,83 @@ export function StageExplorerTab({
                       Carregue a ISO para escanear os sub-blocos internos e identificadores ASCII
                       de efeitos, partes e movimentação desta entrada.
                     </p>
+                  ) : stageScan.sfdInfo ? (
+                    <div className="space-y-4">
+                      <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 text-amber-100">
+                        <div className="font-semibold">
+                          Por que aparecem 0 sub-blocos #XXX e 0 códigos internos aqui?
+                        </div>
+                        <p className="mt-1.5 text-[11px] leading-relaxed text-amber-200/90">
+                          A entrada <span className="font-mono">#{selectedStage.binIndex}</span> é
+                          um vídeo pré-renderizado{' '}
+                          <strong className="font-mono">.SFD</strong> ({stageScan.sfdInfo.format}
+                          ), e não um bloco de cena do motor 3D. Arquivos de vídeo MPEG não guardam
+                          marcadores <span className="font-mono">#AMB/#AMO/#AME</span> nem nomes de
+                          ossos/efeitos — eles contêm apenas pacotes de vídeo e áudio.
+                        </p>
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={jumpToEffectsBlocks}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#3B82F6]"
+                          >
+                            <ScanSearch className="h-3.5 w-3.5" />
+                            Ver blocos reais com códigos em DATA_CMN.AFS
+                          </button>
+                          <button
+                            type="button"
+                            onClick={jumpToReal3dModels}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/10 px-3.5 py-2 text-xs font-medium text-amber-100 hover:bg-amber-500/20"
+                          >
+                            <Box className="h-3.5 w-3.5" />
+                            Ver modelos 3D reais (.amb/.amo)
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#9AA8C0]">
+                          Estrutura MPEG-PS / Sofdec detectada nos primeiros{' '}
+                          {formatBytes(stageScan.sfdInfo.scannedBytes)}
+                        </div>
+                        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                          <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3">
+                            <div className="text-[10px] uppercase text-[#6B7A94]">
+                              Pacotes (00 00 01 BA)
+                            </div>
+                            <div className="mt-1 font-mono text-sm font-semibold text-[#60A5FA]">
+                              {stageScan.sfdInfo.packHeaders.toLocaleString('pt-BR')}
+                            </div>
+                          </div>
+                          <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3">
+                            <div className="text-[10px] uppercase text-[#6B7A94]">
+                              Vídeo (0xE0–0xEF)
+                            </div>
+                            <div className="mt-1 font-mono text-sm font-semibold text-emerald-300">
+                              {stageScan.sfdInfo.videoPackets.toLocaleString('pt-BR')}
+                            </div>
+                          </div>
+                          <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3">
+                            <div className="text-[10px] uppercase text-[#6B7A94]">
+                              Áudio (0xC0–0xDF)
+                            </div>
+                            <div className="mt-1 font-mono text-sm font-semibold text-[#E6ECF5]">
+                              {stageScan.sfdInfo.audioPackets.toLocaleString('pt-BR')}
+                            </div>
+                          </div>
+                          <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3">
+                            <div className="text-[10px] uppercase text-[#6B7A94]">
+                              Privado / Padding
+                            </div>
+                            <div className="mt-1 font-mono text-sm font-semibold text-[#9AA8C0]">
+                              {(
+                                stageScan.sfdInfo.privatePackets + stageScan.sfdInfo.paddingPackets
+                              ).toLocaleString('pt-BR')}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                   ) : (
                     <>
                       <div>
@@ -846,10 +1039,22 @@ export function StageExplorerTab({
                           Sub-blocos detectados no arquivo ({stageScan.subBlocks.length})
                         </div>
                         {stageScan.tagSummary.length === 0 ? (
-                          <p className="text-[#6B7A94]">
-                            Nenhum marcador <code className="font-mono">#XXX</code> alinhado a 16
-                            bytes encontrado nesta entrada.
-                          </p>
+                          <div className="space-y-2 rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3 text-[#8D9CB5]">
+                            <p>
+                              Nenhum marcador <code className="font-mono">#XXX</code> alinhado a 16
+                              bytes encontrado nesta entrada (assinatura inicial:{' '}
+                              <code className="font-mono text-[#60A5FA]">{stageScan.rootTag}</code>
+                              {stageScan.containerLabel ? ` — ${stageScan.containerLabel}` : ''}).
+                            </p>
+                            <button
+                              type="button"
+                              onClick={jumpToEffectsBlocks}
+                              className="inline-flex items-center gap-1.5 rounded bg-[#161D2B] px-2.5 py-1 text-[11px] text-[#93C5FD] hover:bg-[#1D273B]"
+                            >
+                              <ScanSearch className="h-3 w-3" />
+                              Procurar blocos com códigos no Scanner
+                            </button>
+                          </div>
                         ) : (
                           <div className="space-y-1.5">
                             {stageScan.tagSummary.map((item) => (
@@ -878,8 +1083,9 @@ export function StageExplorerTab({
                         </div>
                         {stageScan.internalNames.length === 0 ? (
                           <p className="text-[#6B7A94]">
-                            Nenhum identificador ASCII em maiúsculas detectado neste bloco (use o{' '}
-                            <strong>Scanner de Blocos</strong> para procurar em todo o AFS).
+                            Nenhum identificador ASCII com sublinhado em maiúsculas detectado neste
+                            bloco (use o <strong>Scanner de Blocos</strong> para inspecionar outros
+                            arquivos do AFS).
                           </p>
                         ) : (
                           <div className="flex max-h-48 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3">
@@ -1039,9 +1245,21 @@ export function StageExplorerTab({
                 ))}
               </div>
 
-              <div className="grid max-h-[50vh] grid-cols-2 gap-1.5 overflow-y-auto sm:grid-cols-3 md:grid-cols-5">
+              <div className="grid max-h-[50vh] grid-cols-2 gap-1.5 overflow-y-auto sm:grid-cols-3 md:grid-cols-4">
                 {filteredScanItems.slice(0, 150).map((entry) => {
-                  const convertible = ['amb', 'amo', 'amg', 'amt'].includes(entry.ext);
+                  const is3d = ['amb', 'amo', 'amg'].includes(entry.ext);
+                  const convertible = is3d || entry.ext === 'amt';
+                  const readEntry = async () => {
+                    if (!parsedIso || !activeScanArchive) return null;
+                    return new Uint8Array(
+                      await parsedIso.file
+                        .slice(
+                          activeScanArchive.offset + entry.offset,
+                          activeScanArchive.offset + entry.offset + entry.size,
+                        )
+                        .arrayBuffer(),
+                    );
+                  };
                   return (
                     <div
                       key={entry.index}
@@ -1050,21 +1268,12 @@ export function StageExplorerTab({
                       <button
                         type="button"
                         onClick={() => {
-                          if (!parsedIso || !activeScanArchive) return;
                           void (async () => {
-                            const buf = new Uint8Array(
-                              await parsedIso.file
-                                .slice(
-                                  activeScanArchive.offset + entry.offset,
-                                  activeScanArchive.offset + entry.offset + entry.size,
-                                )
-                                .arrayBuffer(),
-                            );
+                            const buf = await readEntry();
+                            if (!buf || !activeScanArchive) return;
+                            const label = `${activeScanArchive.name.replace(/\.afs$/i, '')}_${entry.name}`;
                             if (convertible) {
-                              onOpenInConverter(
-                                `${activeScanArchive.name.replace(/\.afs$/i, '')}_${entry.name}`,
-                                buf,
-                              );
+                              onOpenInConverter(label, buf);
                             } else {
                               downloadBlob(
                                 new Blob([buf.slice()], { type: 'application/octet-stream' }),
@@ -1079,6 +1288,33 @@ export function StageExplorerTab({
                         {convertible && <Sparkles className="h-3 w-3 shrink-0 text-[#60A5FA]" />}
                         <span className="truncate">{entry.name}</span>
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => void inspectScannerEntry(entry)}
+                        className="shrink-0 rounded bg-[#161D2B] px-1.5 py-0.5 text-[10px] font-sans text-[#93C5FD] hover:bg-[#1E2B44]"
+                        title={`Inspecionar sub-blocos #XXX e códigos internos de ${entry.name}`}
+                      >
+                        Códigos
+                      </button>
+                      {is3d && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void (async () => {
+                              const buf = await readEntry();
+                              if (!buf || !activeScanArchive) return;
+                              onOpenDirectInStudio(
+                                `${activeScanArchive.name.replace(/\.afs$/i, '')}_${entry.name}`,
+                                buf,
+                              );
+                            })();
+                          }}
+                          className="shrink-0 rounded bg-emerald-600/25 px-1.5 py-0.5 text-[10px] font-sans font-semibold text-emerald-300 hover:bg-emerald-600/45"
+                          title={`Converter e abrir ${entry.name} direto no Estúdio 3D`}
+                        >
+                          3D
+                        </button>
+                      )}
                       <span className="shrink-0 text-[9px] text-[#6B7A94]">
                         {Math.round(entry.size / 1024)}K
                       </span>
@@ -1086,6 +1322,124 @@ export function StageExplorerTab({
                   );
                 })}
               </div>
+
+              {inspectedEntry && (
+                <div className="rounded-xl border border-[#263248] bg-[#0B0E14] p-4 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2636] pb-2.5">
+                    <div>
+                      <div className="font-mono text-xs font-semibold text-[#E6ECF5]">
+                        {activeScanArchive?.name} • {inspectedEntry.name}
+                      </div>
+                      <div className="text-[11px] text-[#7F8EA8]">
+                        {formatBytes(inspectedEntry.size)}
+                        {inspectedScan?.containerLabel ? ` • ${inspectedScan.containerLabel}` : ''}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {inspectedBytes && ['amb', 'amo', 'amg'].includes(inspectedEntry.ext) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenDirectInStudio(
+                              `${activeScanArchive?.name.replace(/\.afs$/i, '') ?? 'AFS'}_${inspectedEntry.name}`,
+                              inspectedBytes,
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
+                        >
+                          <Box className="h-3 w-3" />
+                          Abrir no Estúdio 3D
+                        </button>
+                      )}
+                      {inspectedBytes &&
+                        ['amb', 'amo', 'amg', 'amt'].includes(inspectedEntry.ext) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenInConverter(
+                                `${activeScanArchive?.name.replace(/\.afs$/i, '') ?? 'AFS'}_${inspectedEntry.name}`,
+                                inspectedBytes,
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-[#263248] bg-[#161D2B] px-2.5 py-1 text-[11px] text-[#E6ECF5] hover:border-[#3B82F6]"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            Conversor PS2
+                          </button>
+                        )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInspectedEntry(null);
+                          setInspectedScan(null);
+                          setInspectedBytes(null);
+                        }}
+                        className="rounded px-2 py-1 text-[11px] text-[#7F8EA8] hover:text-white"
+                      >
+                        Fechar
+                      </button>
+                    </div>
+                  </div>
+
+                  {inspectedLoading ? (
+                    <div className="text-[#7F8EA8]">Escaneando sub-blocos e códigos…</div>
+                  ) : inspectedScan?.sfdInfo ? (
+                    <div className="text-[11px] text-amber-200">
+                      Vídeo {inspectedScan.sfdInfo.format} —{' '}
+                      {inspectedScan.sfdInfo.packHeaders.toLocaleString('pt-BR')} pacotes MPEG-PS (
+                      {inspectedScan.sfdInfo.videoPackets.toLocaleString('pt-BR')} vídeo,{' '}
+                      {inspectedScan.sfdInfo.audioPackets.toLocaleString('pt-BR')} áudio).
+                    </div>
+                  ) : inspectedScan ? (
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <div>
+                        <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#9AA8C0]">
+                          Sub-blocos #XXX ({inspectedScan.subBlocks.length})
+                        </div>
+                        {inspectedScan.tagSummary.length === 0 ? (
+                          <div className="text-[11px] text-[#6B7A94]">
+                            Sem marcadores #XXX (assinatura: {inspectedScan.rootTag}).
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap gap-1.5">
+                            {inspectedScan.tagSummary.map((t) => (
+                              <span
+                                key={t.tag}
+                                className="rounded border border-[#263248] bg-[#111620] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1]"
+                                title={describeBlockTag(t.tag)}
+                              >
+                                <strong className="text-[#60A5FA]">{t.tag}</strong> × {t.count}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#9AA8C0]">
+                          Nomes / códigos internos ({inspectedScan.internalNames.length})
+                        </div>
+                        {inspectedScan.internalNames.length === 0 ? (
+                          <div className="text-[11px] text-[#6B7A94]">
+                            Nenhum identificador ASCII com sublinhado em maiúsculas encontrado.
+                          </div>
+                        ) : (
+                          <div className="flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+                            {inspectedScan.internalNames.map((n) => (
+                              <span
+                                key={n}
+                                className="rounded bg-[#161D2B] px-1.5 py-0.5 font-mono text-[10px] text-[#CBD5E1]"
+                              >
+                                {n}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              )}
             </>
           )}
         </div>

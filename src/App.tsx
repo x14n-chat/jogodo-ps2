@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Cpu, Disc3, FolderArchive, HardDrive, Layers, MapPin, Sparkles, X } from 'lucide-react';
-import type * as THREE from 'three';
 import { AfsExtractorTab } from './components/AfsExtractorTab.tsx';
 import { CacheTab } from './components/CacheTab.tsx';
 import {
@@ -286,9 +285,14 @@ export function App() {
     setActiveTab('converter');
   };
 
-  const handleSendModelToStudio = (group: THREE.Group, label: string) => {
+  const handleSendModelToStudio = (payload: {
+    name: string;
+    bytes: Uint8Array;
+    amtBytes?: Uint8Array;
+    selectedAmgIndices?: number[];
+  }) => {
     bridgeReqRef.current += 1;
-    setStudioModelBridge({ group, label, requestId: bridgeReqRef.current });
+    setStudioModelBridge({ ...payload, requestId: bridgeReqRef.current });
     setActiveTab('studio');
   };
 
@@ -401,6 +405,7 @@ export function App() {
             discData={effectiveData}
             onOpenAfsFromIso={handleOpenAfsFromIso}
             onOpenInConverter={handleOpenInConverter}
+            onOpenDirectInStudio={(name, bytes) => handleSendModelToStudio({ name, bytes })}
             onOpenModule={handleOpenModule}
             onGoTab={setActiveTab}
           />

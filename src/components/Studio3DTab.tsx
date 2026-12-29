@@ -137,7 +137,13 @@ function colorToHex(color: THREE.Color | null | undefined): string {
 }
 
 interface Studio3DTabProps {
-  externalModel?: { group: THREE.Group; label: string; requestId: number } | null;
+  externalModel?: {
+    name: string;
+    bytes: Uint8Array;
+    amtBytes?: Uint8Array;
+    selectedAmgIndices?: number[];
+    requestId: number;
+  } | null;
 }
 
 export function Studio3DTab({ externalModel }: Studio3DTabProps = {}) {
@@ -940,10 +946,37 @@ export function Studio3DTab({ externalModel }: Studio3DTabProps = {}) {
     };
   }, []);
 
-  // Mount models sent straight from Conversor PS2
+  // Mount models sent straight from Conversor PS2 / Fases & Etapas (rebuild fresh so tab switches never show disposed geometry)
   useEffect(() => {
     if (!externalModel || !sceneApiRef.current) return;
-    sceneApiRef.current.setModel(externalModel.group, externalModel.label);
+    setError(null);
+    setStatus(`Convertendo ${externalModel.name}…`);
+    try {
+      const base = parseBudokaiAsset(externalModel.bytes, externalModel.name);
+      const parsed =
+        externalModel.amtBytes && base.textures.length === 0
+          ? {
+              ...base,
+              textures: parseBudokaiAsset(externalModel.amtBytes, 'texturas.amt').textures,
+              hasTextures: true,
+            }
+          : base;
+
+      if (!parsed.hasModel) {
+        setStatus('');
+        setError(
+          parsed.warnings[0] ??
+            `"${externalModel.name}" não contém malha 3D decodificável (verifique se é um arquivo .amb/.amo/.amg).`,
+        );
+        return;
+      }
+
+      const group = buildThreeGroupFromBudokai(parsed, externalModel.selectedAmgIndices);
+      sceneApiRef.current.setModel(group, externalModel.name);
+    } catch (err) {
+      setStatus('');
+      setError(`Erro ao abrir modelo PS2: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }, [externalModel]);
 
   const loadFiles = async (files: File[]) => {

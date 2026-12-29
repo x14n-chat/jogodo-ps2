@@ -29,15 +29,17 @@ export interface ConverterExternalPayload {
 }
 
 export interface StudioModelBridge {
-  group: THREE.Group;
-  label: string;
+  name: string;
+  bytes: Uint8Array;
+  amtBytes?: Uint8Array;
+  selectedAmgIndices?: number[];
   requestId: number;
 }
 
 interface ConverterTabProps {
   parsedIso: ParsedIso | null;
   externalPayload?: ConverterExternalPayload | null;
-  onSendToStudio: (group: THREE.Group, label: string) => void;
+  onSendToStudio: (payload: Omit<StudioModelBridge, 'requestId'>) => void;
 }
 
 function downloadBlob(blob: Blob, filename: string) {
@@ -265,14 +267,14 @@ export function ConverterTab({
   };
 
   const handleSendToStudio = () => {
-    if (!decoded || !decoded.hasModel) return;
+    if (!decoded || !decoded.hasModel || !rawBytes) return;
     setError(null);
-    try {
-      const group = buildThreeGroupFromBudokai(decoded, selectedAmgIndices);
-      onSendToStudio(group, `${decoded.sourceName} (PS2)`);
-    } catch (err) {
-      setError(`Erro ao montar modelo 3D: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    onSendToStudio({
+      name: `${decoded.sourceName} (PS2)`,
+      bytes: rawBytes,
+      amtBytes: extraAmtBytes ?? undefined,
+      selectedAmgIndices,
+    });
   };
 
   const handleExportGlb = async () => {

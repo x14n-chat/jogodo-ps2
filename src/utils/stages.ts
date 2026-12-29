@@ -187,8 +187,21 @@ export function classifyAfsEntries(entries: AfsEntry[]): CategorizedAfsSummary {
   return { visual, textures, effects, audio, other, tagCounts };
 }
 
+export interface SfdStreamSummary {
+  format: string;
+  packHeaders: number;
+  videoPackets: number;
+  audioPackets: number;
+  privatePackets: number;
+  paddingPackets: number;
+  scannedBytes: number;
+  hasSofdecHeader: boolean;
+}
+
 export interface BlockSignatureScan {
   rootTag: string;
+  containerLabel: string | null;
+  sfdInfo: SfdStreamSummary | null;
   subBlocks: Array<{ tag: string; offset: number }>;
   tagSummary: Array<{ tag: string; count: number }>;
   internalNames: string[];
@@ -204,22 +217,109 @@ function readTag4(bytes: Uint8Array, pos: number): string {
   return out;
 }
 
+function isMpegPsHeader(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 4 &&
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x00 &&
+    bytes[2] === 0x01 &&
+    bytes[3] === 0xba
+  );
+}
+
+function scanMpegPsSfd(bytes: Uint8Array): SfdStreamSummary {
+  const limit = Math.min(bytes.length, 4 * 1024 * 1024);
+  let packHeaders = 0;
+  let videoPackets = 0;
+  let audioPackets = 0;
+  let privatePackets = 0;
+  let paddingPackets = 0;
+  let hasSofdecHeader = false;
+
+  for (let i = 0; i + 4 <= limit; i += 1) {
+    if (bytes[i] === 0x00 && bytes[i + 1] === 0x00 && bytes[i + 2] === 0x01) {
+      const code = bytes[i + 3];
+      if (code === 0xba) packHeaders += 1;
+      else if (code >= 0xe0 && code <= 0xef) videoPackets += 1;
+      else if (code >= 0xc0 && code <= 0xdf) audioPackets += 1;
+      else if (code === 0xbd || code === 0xbf) privatePackets += 1;
+      else if (code === 0xbe) paddingPackets += 1;
+      i += 3;
+    } else if (
+      !hasSofdecHeader &&
+      i < 4096 &&
+      bytes[i] === 0x53 && // 'S'
+      bytes[i + 1] === 0x6f && // 'o'
+      bytes[i + 2] === 0x66 && // 'f'
+      bytes[i + 3] === 0x64 && // 'd'
+      bytes[i + 4] === 0x65 && // 'e'
+      bytes[i + 5] === 0x63 // 'c'
+    ) {
+      hasSofdecHeader = true;
+    }
+  }
+
+  return {
+    format: hasSofdecHeader ? 'CRI Sofdec MPEG-PS (.sfd)' : 'Fluxo MPEG-PS / Sofdec (.sfd)',
+    packHeaders,
+    videoPackets,
+    audioPackets,
+    privatePackets,
+    paddingPackets,
+    scannedBytes: limit,
+    hasSofdecHeader,
+  };
+}
+
+function detectContainerLabel(bytes: Uint8Array): string | null {
+  if (bytes.length < 4) return null;
+  if (isMpegPsHeader(bytes)) return 'CRI Sofdec MPEG-PS (vídeo pré-renderizado)';
+  if (bytes[0] === 0x41 && bytes[1] === 0x46 && bytes[2] === 0x53 && bytes[3] === 0x00) {
+    return 'Pacote AFS aninhado';
+  }
+  if (bytes[0] === 0x54 && bytes[1] === 0x49 && bytes[2] === 0x4d && bytes[3] === 0x32) {
+    return 'Textura PS2 TIM2';
+  }
+  if (bytes[0] === 0x56 && bytes[1] === 0x41 && bytes[2] === 0x47 && bytes[3] === 0x70) {
+    return 'Áudio PS2 VAGp (SPU2 ADPCM)';
+  }
+  if (bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46) {
+    return 'Executável/Módulo ELF PS2';
+  }
+  if (bytes[0] === 0x80 && bytes[1] === 0x00) {
+    return 'Possível áudio CRI ADX';
+  }
+  if (bytes[0] === 0x23) {
+    const tag = readTag4(bytes, 0);
+    if (/^#[A-Z0-9]{3}$/.test(tag)) {
+      return describeBlockTag(tag);
+    }
+  }
+  return null;
+}
+
 /**
- * Scans a real binary block for embedded #XXX signatures and readable internal ASCII identifiers
- * (such as bone/part/object names like XBRL_BODY, BRL_WAIST, etc.).
+ * Scans a real binary block for embedded #XXX signatures, container metadata,
+ * and readable internal ASCII identifiers (such as bone/part/object names like XBRL_BODY).
  */
 export function scanBlockSignatures(bytes: Uint8Array): BlockSignatureScan {
   const rootTag = bytes.length >= 4 && bytes[0] === 0x23 ? readTag4(bytes, 0) : '';
+  const containerLabel = detectContainerLabel(bytes);
+  const sfdInfo = isMpegPsHeader(bytes) ? scanMpegPsSfd(bytes) : null;
+
   const subBlocks: Array<{ tag: string; offset: number }> = [];
   const counts = new Map<string, number>();
 
-  for (let pos = 0; pos + 16 <= bytes.length; pos += 16) {
-    if (bytes[pos] === 0x23) {
-      const tag = readTag4(bytes, pos);
-      if (/^#[A-Z0-9]{3}$/.test(tag)) {
-        counts.set(tag, (counts.get(tag) ?? 0) + 1);
-        if (subBlocks.length < 160) {
-          subBlocks.push({ tag, offset: pos });
+  // Only scan #XXX Budokai chunks on non-MPEG video containers
+  if (!sfdInfo) {
+    for (let pos = 0; pos + 16 <= bytes.length; pos += 16) {
+      if (bytes[pos] === 0x23) {
+        const tag = readTag4(bytes, pos);
+        if (/^#[A-Z0-9]{3}$/.test(tag)) {
+          counts.set(tag, (counts.get(tag) ?? 0) + 1);
+          if (subBlocks.length < 160) {
+            subBlocks.push({ tag, offset: pos });
+          }
         }
       }
     }
@@ -227,32 +327,34 @@ export function scanBlockSignatures(bytes: Uint8Array): BlockSignatureScan {
 
   // Extract clean uppercase/underscore ASCII identifiers (e.g. XBRL_BODY, BRL_HEAD, STG_FLOOR)
   const nameSet = new Set<string>();
-  const scanLimit = Math.min(bytes.length, 2 * 1024 * 1024);
-  let i = 0;
-  while (i < scanLimit && nameSet.size < 80) {
-    const c = bytes[i];
-    if ((c >= 65 && c <= 90) || c === 95) {
-      let j = i;
-      while (
-        j < scanLimit &&
-        ((bytes[j] >= 65 && bytes[j] <= 90) ||
-          (bytes[j] >= 48 && bytes[j] <= 57) ||
-          bytes[j] === 95)
-      ) {
-        j += 1;
-      }
-      const len = j - i;
-      const followedByNull = j < scanLimit && bytes[j] === 0;
-      if (len >= 5 && len <= 28 && followedByNull) {
-        let str = '';
-        for (let k = i; k < j; k += 1) str += String.fromCharCode(bytes[k]);
-        if (str.includes('_') && /[A-Z]{2,}/.test(str)) {
-          nameSet.add(str);
+  if (!sfdInfo) {
+    const scanLimit = Math.min(bytes.length, 2 * 1024 * 1024);
+    let i = 0;
+    while (i < scanLimit && nameSet.size < 80) {
+      const c = bytes[i];
+      if ((c >= 65 && c <= 90) || c === 95) {
+        let j = i;
+        while (
+          j < scanLimit &&
+          ((bytes[j] >= 65 && bytes[j] <= 90) ||
+            (bytes[j] >= 48 && bytes[j] <= 57) ||
+            bytes[j] === 95)
+        ) {
+          j += 1;
         }
+        const len = j - i;
+        const followedByNull = j < scanLimit && bytes[j] === 0;
+        if (len >= 5 && len <= 28 && followedByNull) {
+          let str = '';
+          for (let k = i; k < j; k += 1) str += String.fromCharCode(bytes[k]);
+          if (str.includes('_') && /[A-Z]{2,}/.test(str)) {
+            nameSet.add(str);
+          }
+        }
+        i = j + 1;
+      } else {
+        i += 1;
       }
-      i = j + 1;
-    } else {
-      i += 1;
     }
   }
 
@@ -261,7 +363,15 @@ export function scanBlockSignatures(bytes: Uint8Array): BlockSignatureScan {
     .sort((a, b) => b.count - a.count);
 
   return {
-    rootTag: rootTag || (bytes.length >= 4 ? `0x${Array.from(bytes.subarray(0, 4)).map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join('')}` : 'VAZIO'),
+    rootTag:
+      rootTag ||
+      (bytes.length >= 4
+        ? `0x${Array.from(bytes.subarray(0, 4))
+            .map((b) => b.toString(16).toUpperCase().padStart(2, '0'))
+            .join('')}`
+        : 'VAZIO'),
+    containerLabel,
+    sfdInfo,
     subBlocks,
     tagSummary,
     internalNames: Array.from(nameSet),
