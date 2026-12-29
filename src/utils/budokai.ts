@@ -683,10 +683,11 @@ function decodeAmoBlock(
   const amgTableOff = view.getUint32(amoOffset + 0x1c, true);
   const slots: BudokaiAmgSlot[] = [];
 
-  if (amgCount > 0 && amgCount <= 128 && amoOffset + amgTableOff + amgCount * 4 <= amoEnd) {
+  if (amgCount > 0 && amgCount <= 512 && amoOffset + amgTableOff + amgCount * 4 <= amoEnd) {
     for (let i = 0; i < amgCount; i += 1) {
       const relPtr = view.getUint32(amoOffset + amgTableOff + i * 4, true);
       const absPtr = amoOffset + relPtr;
+      if (absPtr < amoOffset || absPtr + 0x20 > amoEnd) continue;
       const slot = decodeAmgBlock(bytes, absPtr, i, amoEnd, texCount, options);
       if (slot) slots.push(slot);
     }
@@ -697,40 +698,55 @@ function decodeAmoBlock(
   return slots;
 }
 
-function extractAmbChunks(bytes: Uint8Array): BudokaiAssetChunk[] {
+function extractAmbChunks(
+  bytes: Uint8Array,
+  baseOffset = 0,
+  maxEnd = bytes.length,
+): BudokaiAssetChunk[] {
   const chunks: BudokaiAssetChunk[] = [];
-  if (bytes.length < 0x20 || !hasMagic(bytes, 0, '#AMB')) return chunks;
+  const sliceLen = maxEnd - baseOffset;
+  if (sliceLen < 0x20 || !hasMagic(bytes, baseOffset, '#AMB')) return chunks;
 
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const view = new DataView(bytes.buffer, bytes.byteOffset + baseOffset, sliceLen);
   const count = view.getUint32(0x10, true);
   const tableOffset = view.getUint32(0x14, true);
 
-  if (count > 0 && count <= 256 && tableOffset + count * 16 <= bytes.length) {
+  if (count > 0 && count <= 512 && tableOffset + count * 16 <= sliceLen) {
     for (let i = 0; i < count; i += 1) {
       const row = tableOffset + i * 16;
-      const off = view.getUint32(row, true);
+      const relOff = view.getUint32(row, true);
       const size = view.getUint32(row + 4, true);
       const id = view.getUint32(row + 8, true);
-      if (off >= 16 && size >= 16 && off + size <= bytes.length) {
-        const tag = readAscii(bytes, off, 4) || 'BIN';
-        chunks.push({ index: i, tag, offset: off, size, id });
+      if (relOff >= 16 && size >= 16 && relOff + size <= sliceLen) {
+        const absOff = baseOffset + relOff;
+        const tag = readAscii(bytes, absOff, 4) || 'BIN';
+        chunks.push({ index: i, tag, offset: absOff, size, id });
       }
     }
   }
 
-  // Fallback scan if header table didn't yield usable #AMO/#AMT blocks
+  // Fallback scan if header table didn't yield usable chunks
   if (chunks.length === 0) {
     const found: Array<{ offset: number; tag: string }> = [];
-    for (let p = 0x20; p + 16 <= bytes.length; p += 16) {
+    for (let p = baseOffset + 0x20; p + 16 <= maxEnd; p += 16) {
       if (bytes[p] === 0x23) {
         const tag = readAscii(bytes, p, 4);
-        if (tag === '#AMO' || tag === '#AMT' || tag === '#AME' || tag === '#AMG') {
+        if (
+          tag === '#AMB' ||
+          tag === '#AMO' ||
+          tag === '#AMT' ||
+          tag === '#AME' ||
+          tag === '#AMG' ||
+          tag === '#AMA' ||
+          tag === '#AMN' ||
+          tag === '#AMS'
+        ) {
           found.push({ offset: p, tag });
         }
       }
     }
     for (let i = 0; i < found.length; i += 1) {
-      const next = i + 1 < found.length ? found[i + 1].offset : bytes.length;
+      const next = i + 1 < found.length ? found[i + 1].offset : maxEnd;
       chunks.push({
         index: i,
         tag: found[i].tag,
@@ -744,6 +760,77 @@ function extractAmbChunks(bytes: Uint8Array): BudokaiAssetChunk[] {
   return chunks;
 }
 
+function summarizeChunkTags(chunks: BudokaiAssetChunk[]): string {
+  const counts = new Map<string, number>();
+  for (const ch of chunks) {
+    const key = ch.tag && ch.tag.startsWith('#') ? ch.tag : 'BIN';
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  if (counts.size === 0) return 'nenhum sub-bloco identificado';
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([tag, n]) => `${tag}×${n}`)
+    .join(', ');
+}
+
+/**
+ * Lightweight probe for #AMB/.amo/.amg entries: checks recursively whether the container
+ * actually contains #AMO/#AMG geometry or only textures/effects/animations.
+ */
+export function probeBudokaiContainerTags(bytes: Uint8Array): {
+  rootTag: string;
+  hasAmoOrAmg: boolean;
+  hasAmt: boolean;
+  hasEffectsOrAnim: boolean;
+  tags: string[];
+} {
+  const rootTag = bytes.length >= 4 && bytes[0] === 0x23 ? readAscii(bytes, 0, 4) : '';
+  const tagSet = new Set<string>();
+
+  const visit = (base: number, end: number, depth: number) => {
+    if (depth > 3 || end - base < 0x20) return;
+    if (hasMagic(bytes, base, '#AMB')) {
+      tagSet.add('#AMB');
+      const inner = extractAmbChunks(bytes, base, end);
+      for (const ch of inner) {
+        if (ch.tag.startsWith('#')) tagSet.add(ch.tag);
+        if (ch.tag === '#AMB' && ch.offset > base) {
+          visit(ch.offset, ch.offset + ch.size, depth + 1);
+        }
+      }
+      return;
+    }
+    if (hasMagic(bytes, base, '#AMO')) tagSet.add('#AMO');
+    else if (hasMagic(bytes, base, '#AMG')) tagSet.add('#AMG');
+    else if (hasMagic(bytes, base, '#AMT')) tagSet.add('#AMT');
+    else if (rootTag.startsWith('#')) tagSet.add(rootTag);
+  };
+
+  visit(0, bytes.length, 0);
+
+  // Quick 16-byte aligned check if top-level #AMB didn't expose nested #AMO/#AMG
+  if (!tagSet.has('#AMO') && !tagSet.has('#AMG') && bytes.length >= 0x40) {
+    const limit = Math.min(bytes.length, 512 * 1024);
+    for (let p = 0x20; p + 16 <= limit; p += 16) {
+      if (bytes[p] === 0x23 && bytes[p + 1] === 0x41 && bytes[p + 2] === 0x4d) {
+        const tag = readAscii(bytes, p, 4);
+        if (tag === '#AMO' || tag === '#AMG' || tag === '#AMT' || tag === '#AME' || tag === '#AMA' || tag === '#AMN' || tag === '#AMS') {
+          tagSet.add(tag);
+        }
+      }
+    }
+  }
+
+  return {
+    rootTag: rootTag || 'BIN',
+    hasAmoOrAmg: tagSet.has('#AMO') || tagSet.has('#AMG'),
+    hasAmt: tagSet.has('#AMT'),
+    hasEffectsOrAnim:
+      tagSet.has('#AME') || tagSet.has('#AMA') || tagSet.has('#AMN') || tagSet.has('#AMS'),
+    tags: Array.from(tagSet).sort(),
+  };
+}
+
 export function parseBudokaiAsset(
   bytes: Uint8Array,
   sourceName: string,
@@ -751,37 +838,118 @@ export function parseBudokaiAsset(
 ): ParsedBudokaiAsset {
   const warnings: string[] = [];
   let rootFormat: BudokaiRootFormat = 'UNKNOWN';
-  let chunks: BudokaiAssetChunk[] = [];
+  const chunks: BudokaiAssetChunk[] = [];
   const textures: DecodedAmtTexture[] = [];
   let amgSlots: BudokaiAmgSlot[] = [];
 
   if (hasMagic(bytes, 0, '#AMB')) {
     rootFormat = 'AMB';
-    chunks = extractAmbChunks(bytes);
+    const amtTargets: Array<{ offset: number; size: number }> = [];
+    const modelTargets: Array<{ kind: 'AMO' | 'AMG'; offset: number; size: number }> = [];
+    const visitedAmb = new Set<number>();
+
+    const collectAmb = (base: number, end: number, depth: number) => {
+      if (depth > 4 || visitedAmb.has(base)) return;
+      visitedAmb.add(base);
+      const localChunks = extractAmbChunks(bytes, base, end);
+      for (const ch of localChunks) {
+        if (depth === 0) chunks.push(ch);
+        if (hasMagic(bytes, ch.offset, '#AMT')) {
+          amtTargets.push({ offset: ch.offset, size: ch.size });
+        } else if (hasMagic(bytes, ch.offset, '#AMO')) {
+          modelTargets.push({ kind: 'AMO', offset: ch.offset, size: ch.size });
+        } else if (hasMagic(bytes, ch.offset, '#AMG')) {
+          modelTargets.push({ kind: 'AMG', offset: ch.offset, size: ch.size });
+        } else if (hasMagic(bytes, ch.offset, '#AMB') && ch.offset > base) {
+          if (depth > 0) chunks.push(ch);
+          collectAmb(ch.offset, ch.offset + ch.size, depth + 1);
+        }
+      }
+    };
+
+    collectAmb(0, bytes.length, 0);
 
     // 1. Decode all #AMT texture blocks first so model meshes know texture count
-    for (const ch of chunks) {
-      if (hasMagic(bytes, ch.offset, '#AMT')) {
-        textures.push(...decodeAmtBlock(bytes, ch.offset, ch.size, options, warnings));
-      }
+    for (const t of amtTargets) {
+      textures.push(...decodeAmtBlock(bytes, t.offset, t.size, options, warnings));
     }
 
     // 2. Decode all #AMO and standalone #AMG blocks
-    for (const ch of chunks) {
-      if (hasMagic(bytes, ch.offset, '#AMO')) {
-        amgSlots.push(
-          ...decodeAmoBlock(bytes, ch.offset, ch.size, textures.length, options, warnings),
-        );
-      } else if (hasMagic(bytes, ch.offset, '#AMG')) {
+    for (const m of modelTargets) {
+      if (m.kind === 'AMO') {
+        const decoded = decodeAmoBlock(bytes, m.offset, m.size, textures.length, options, warnings);
+        for (const slot of decoded) {
+          amgSlots.push({ ...slot, index: amgSlots.length });
+        }
+      } else {
         const slot = decodeAmgBlock(
           bytes,
-          ch.offset,
+          m.offset,
           amgSlots.length,
-          ch.offset + ch.size,
+          m.offset + m.size,
           textures.length,
           options,
         );
         if (slot) amgSlots.push(slot);
+      }
+    }
+
+    // 3. Deep fallback scan if #AMB header table missed embedded #AMO/#AMG/#AMT blocks
+    const hasAnyTris = amgSlots.some((s) => s.totalTriangles > 0);
+    if (!hasAnyTris) {
+      const scannedModels: Array<{ kind: 'AMO' | 'AMG'; offset: number }> = [];
+      for (let p = 0x20; p + 0x20 <= bytes.length; p += 16) {
+        if (hasMagic(bytes, p, '#AMO')) {
+          scannedModels.push({ kind: 'AMO', offset: p });
+        }
+      }
+      if (scannedModels.length === 0) {
+        for (let p = 0x20; p + 0x20 <= bytes.length; p += 16) {
+          if (hasMagic(bytes, p, '#AMG')) {
+            scannedModels.push({ kind: 'AMG', offset: p });
+          }
+        }
+      }
+      if (textures.length === 0) {
+        for (let p = 0x20; p + 0x20 <= bytes.length; p += 16) {
+          if (hasMagic(bytes, p, '#AMT')) {
+            const decoded = decodeAmtBlock(bytes, p, bytes.length - p, options, []);
+            if (decoded.length > 0) {
+              textures.push(...decoded);
+              break;
+            }
+          }
+        }
+      }
+      for (let i = 0; i < scannedModels.length; i += 1) {
+        const entry = scannedModels[i];
+        const end = i + 1 < scannedModels.length ? scannedModels[i + 1].offset : bytes.length;
+        if (entry.kind === 'AMO') {
+          const decoded = decodeAmoBlock(bytes, entry.offset, end - entry.offset, textures.length, options, []);
+          for (const slot of decoded) {
+            if (slot.totalTriangles > 0) {
+              amgSlots.push({ ...slot, index: amgSlots.length });
+            }
+          }
+        } else {
+          const slot = decodeAmgBlock(bytes, entry.offset, amgSlots.length, end, textures.length, options);
+          if (slot && slot.totalTriangles > 0) {
+            amgSlots.push(slot);
+          }
+        }
+      }
+    }
+
+    if (!amgSlots.some((s) => s.totalTriangles > 0)) {
+      const summary = summarizeChunkTags(chunks);
+      if (textures.length > 0) {
+        warnings.push(
+          `"${sourceName}" é um #AMB só de texturas (#AMT ×${textures.length}, sub-blocos: ${summary}) — sem malha 3D #AMO/#AMG. Abra no Conversor PS2 para extrair os PNGs.`,
+        );
+      } else {
+        warnings.push(
+          `"${sourceName}" é um #AMB sem malha 3D #AMO/#AMG (conteúdo detectado: ${summary}). Use o filtro "Só com 3D (#AMO/#AMG)" no Scanner de Blocos.`,
+        );
       }
     }
   } else if (hasMagic(bytes, 0, '#AMO')) {

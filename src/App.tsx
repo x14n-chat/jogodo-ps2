@@ -63,6 +63,10 @@ export function App() {
   const bridgeReqRef = useRef(0);
   const [converterPayload, setConverterPayload] = useState<ConverterExternalPayload | null>(null);
   const [studioModelBridge, setStudioModelBridge] = useState<StudioModelBridge | null>(null);
+  const [stagesJumpReq, setStagesJumpReq] = useState(0);
+  const [stagesJumpStep, setStagesJumpStep] = useState<
+    'start' | 'title' | 'audio' | 'stages' | 'scanner' | undefined
+  >(undefined);
 
   useEffect(() => {
     fetch('/api/disc')
@@ -408,6 +412,8 @@ export function App() {
             onOpenDirectInStudio={(name, bytes) => handleSendModelToStudio({ name, bytes })}
             onOpenModule={handleOpenModule}
             onGoTab={setActiveTab}
+            initialStep={stagesJumpStep}
+            initialStepRequestId={stagesJumpReq}
           />
         ) : activeTab === 'afs' ? (
           <AfsExtractorTab
@@ -432,7 +438,15 @@ export function App() {
                 onConvertFromIso={handleOpenInConverter}
               />
             )}
-            <Studio3DTab externalModel={studioModelBridge} />
+            <Studio3DTab
+              externalModel={studioModelBridge}
+              onOpenConverter={handleOpenInConverter}
+              onBackToScanner={() => {
+                setStagesJumpStep('scanner');
+                setStagesJumpReq((n) => n + 1);
+                setActiveTab('stages');
+              }}
+            />
           </>
         ) : error && !parsedIso ? (
           <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-6 text-sm text-rose-200">

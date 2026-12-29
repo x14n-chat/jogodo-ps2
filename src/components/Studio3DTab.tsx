@@ -144,9 +144,15 @@ interface Studio3DTabProps {
     selectedAmgIndices?: number[];
     requestId: number;
   } | null;
+  onOpenConverter?: (name: string, bytes: Uint8Array) => void;
+  onBackToScanner?: () => void;
 }
 
-export function Studio3DTab({ externalModel }: Studio3DTabProps = {}) {
+export function Studio3DTab({
+  externalModel,
+  onOpenConverter,
+  onBackToScanner,
+}: Studio3DTabProps = {}) {
   const mountRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textureInputRef = useRef<HTMLInputElement>(null);
@@ -1127,24 +1133,65 @@ export function Studio3DTab({ externalModel }: Studio3DTabProps = {}) {
         {!hasModel && (
           <div className="pointer-events-none absolute inset-x-0 top-1/4 flex flex-col items-center justify-center px-4 text-center">
             <div className="pointer-events-auto max-w-md rounded-xl border border-[#263248] bg-[#111620]/95 px-6 py-5 shadow-lg">
-              <p className="text-sm font-medium text-[#E6ECF5]">
-                Arraste um personagem ou mapa{' '}
-                <code className="font-mono text-[#60A5FA]">.glb</code>,{' '}
-                <code className="font-mono text-[#60A5FA]">.gltf</code> ou{' '}
-                <code className="font-mono text-[#60A5FA]">.obj + .mtl</code>
-              </p>
-              <p className="mt-1.5 text-xs text-[#7F8EA8]">
-                Você também pode selecionar texturas <code className="font-mono">.png/.jpg</code>{' '}
-                junto com o <code className="font-mono">.obj + .mtl</code>.
-              </p>
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-medium text-white transition hover:bg-[#3B82F6]"
-              >
-                <Upload className="h-3.5 w-3.5" />
-                Abrir modelo 3D
-              </button>
+              {error ? (
+                <>
+                  <p className="text-sm font-semibold text-amber-200">
+                    Este arquivo não contém malha 3D exibível
+                  </p>
+                  <p className="mt-2 text-xs leading-relaxed text-[#CBD5E1]">{error}</p>
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                    {onBackToScanner && (
+                      <button
+                        type="button"
+                        onClick={onBackToScanner}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#3B82F6]"
+                      >
+                        Voltar ao Scanner de Blocos
+                      </button>
+                    )}
+                    {externalModel && onOpenConverter && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenConverter(externalModel.name, externalModel.bytes)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25"
+                      >
+                        Abrir no Conversor PS2
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#263248] bg-[#161D2B] px-3.5 py-2 text-xs font-medium text-[#E6ECF5] transition hover:border-[#3B82F6]"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      Outro arquivo
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="text-sm font-medium text-[#E6ECF5]">
+                    Arraste um modelo{' '}
+                    <code className="font-mono text-[#60A5FA]">.amb/.amo/.amg</code>,{' '}
+                    <code className="font-mono text-[#60A5FA]">.glb</code>,{' '}
+                    <code className="font-mono text-[#60A5FA]">.gltf</code> ou{' '}
+                    <code className="font-mono text-[#60A5FA]">.obj + .mtl</code>
+                  </p>
+                  <p className="mt-1.5 text-xs text-[#7F8EA8]">
+                    Você também pode selecionar texturas{' '}
+                    <code className="font-mono">.png/.jpg</code> junto com o{' '}
+                    <code className="font-mono">.obj + .mtl</code>.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-medium text-white transition hover:bg-[#3B82F6]"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Abrir modelo 3D
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}

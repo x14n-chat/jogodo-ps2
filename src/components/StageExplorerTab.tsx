@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { DiscOverviewResponse } from '../types.ts';
 import { parseAfs, type AfsEntry, type AfsSource } from '../utils/afs.ts';
+import { probeBudokaiContainerTags } from '../utils/budokai.ts';
 import type { IsoFileEntry, ParsedIso } from '../utils/iso9660.ts';
 import {
   BUDOKAI3_STAGE_SLOTS,
@@ -40,6 +41,8 @@ interface StageExplorerTabProps {
   onOpenDirectInStudio: (name: string, bytes: Uint8Array) => void;
   onOpenModule: (name: string) => void;
   onGoTab: (tab: 'iso' | 'stages' | 'afs' | 'converter' | 'studio' | 'overview' | 'modules' | 'cache') => void;
+  initialStep?: FlowStep;
+  initialStepRequestId?: number;
 }
 
 function downloadBlob(blob: Blob, filename: string) {
@@ -68,10 +71,18 @@ export function StageExplorerTab({
   onOpenDirectInStudio,
   onOpenModule,
   onGoTab,
+  initialStep,
+  initialStepRequestId,
 }: StageExplorerTabProps) {
-  const [step, setStep] = useState<FlowStep>('stages');
+  const [step, setStep] = useState<FlowStep>(initialStep ?? 'stages');
   const [selectedStage, setSelectedStage] = useState<DocumentedStageSlot>(BUDOKAI3_STAGE_SLOTS[0]);
   const [detailTab, setDetailTab] = useState<StageDetailTab>('files');
+
+  useEffect(() => {
+    if (initialStep && initialStepRequestId) {
+      setStep(initialStep);
+    }
+  }, [initialStep, initialStepRequestId]);
 
   // Cached AFS entry lists from the loaded ISO
   const [cmnAfsEntry, setCmnAfsEntry] = useState<IsoFileEntry | null>(null);
@@ -95,6 +106,11 @@ export function StageExplorerTab({
   const [inspectedScan, setInspectedScan] = useState<BlockSignatureScan | null>(null);
   const [inspectedBytes, setInspectedBytes] = useState<Uint8Array | null>(null);
   const [inspectedLoading, setInspectedLoading] = useState(false);
+  const [ambProbeMap, setAmbProbeMap] = useState<
+    Record<number, { has3d: boolean; hasTex: boolean; hasFx: boolean; tags: string[] }>
+  >({});
+  const [ambProbing, setAmbProbing] = useState<{ done: number; total: number } | null>(null);
+  const [onlyVerified3d, setOnlyVerified3d] = useState(false);
 
   // Automatically locate and index DATA_CMN.AFS whenever an ISO is loaded
   useEffect(() => {
@@ -281,6 +297,9 @@ export function StageExplorerTab({
     setScanArchivePath(archive.path);
     setScanLoading(true);
     setScanError(null);
+    setAmbProbeMap({});
+    setAmbProbing(null);
+    setOnlyVerified3d(false);
     try {
       const baseSlice = parsedIso.file.slice(archive.offset, archive.offset + archive.size);
       const source: AfsSource = {
@@ -301,13 +320,164 @@ export function StageExplorerTab({
 
   const scanSummary = useMemo(() => classifyAfsEntries(scanEntries), [scanEntries]);
 
+  const activeScanArchive = useMemo(
+    () => isoDataAfsFiles.find((f) => f.path === scanArchivePath) ?? null,
+    [isoDataAfsFiles, scanArchivePath],
+  );
+
+  // Auto-open DATA_CMN.AFS in scanner if user jumped here from Studio 3D with empty scanEntries
+  useEffect(() => {
+    if (step === 'scanner' && cmnAfsEntry && cmnEntries.length > 0 && scanEntries.length === 0) {
+      setScanArchivePath(cmnAfsEntry.path);
+      setScanEntries(cmnEntries);
+    }
+  }, [step, cmnAfsEntry, cmnEntries, scanEntries.length]);
+
+  // Lightweight header probe for #AMB entries so the user sees which ones REALLY hold #AMO/#AMG 3D geometry
+  useEffect(() => {
+    if (
+      step !== 'scanner' ||
+      scanCategory !== 'visual' ||
+      !parsedIso ||
+      !activeScanArchive ||
+      scanSummary.visual.length === 0
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const targets = scanSummary.visual;
+    setAmbProbeMap({});
+    setAmbProbing({ done: 0, total: targets.length });
+
+    void (async () => {
+      const localMap: Record<
+        number,
+        { has3d: boolean; hasTex: boolean; hasFx: boolean; tags: string[] }
+      > = {};
+
+      const readAscii4 = (arr: Uint8Array, pos: number) => {
+        if (pos + 4 > arr.length) return '';
+        let s = '';
+        for (let i = 0; i < 4; i += 1) {
+          const c = arr[pos + i];
+          s += c >= 32 && c <= 126 ? String.fromCharCode(c) : '';
+        }
+        return s;
+      };
+
+      for (let idx = 0; idx < targets.length; idx += 1) {
+        if (cancelled) return;
+        const entry = targets[idx];
+        if (entry.ext === 'amo' || entry.ext === 'amg') {
+          localMap[entry.index] = {
+            has3d: true,
+            hasTex: false,
+            hasFx: false,
+            tags: [`#${entry.ext.toUpperCase()}`],
+          };
+        } else {
+          try {
+            const absBase = activeScanArchive.offset + entry.offset;
+            const headBuf = new Uint8Array(
+              await parsedIso.file.slice(absBase, absBase + Math.min(32, entry.size)).arrayBuffer(),
+            );
+            const tagSet = new Set<string>();
+            let needsDeepProbe = false;
+
+            if (headBuf.length >= 0x18 && readAscii4(headBuf, 0) === '#AMB') {
+              tagSet.add('#AMB');
+              const hv = new DataView(headBuf.buffer, headBuf.byteOffset, headBuf.byteLength);
+              const count = hv.getUint32(0x10, true);
+              const tableOff = hv.getUint32(0x14, true);
+
+              if (count > 0 && count <= 256 && tableOff + count * 16 <= entry.size) {
+                const tblBuf = new Uint8Array(
+                  await parsedIso.file
+                    .slice(absBase + tableOff, absBase + tableOff + count * 16)
+                    .arrayBuffer(),
+                );
+                const tv = new DataView(tblBuf.buffer, tblBuf.byteOffset, tblBuf.byteLength);
+                for (let ci = 0; ci < Math.min(count, 48); ci += 1) {
+                  const relOff = tv.getUint32(ci * 16, true);
+                  const sz = tv.getUint32(ci * 16 + 4, true);
+                  if (relOff >= 16 && sz >= 16 && relOff + 4 <= entry.size) {
+                    const magic = new Uint8Array(
+                      await parsedIso.file
+                        .slice(absBase + relOff, absBase + relOff + 4)
+                        .arrayBuffer(),
+                    );
+                    const t = readAscii4(magic, 0);
+                    if (t.startsWith('#')) {
+                      tagSet.add(t);
+                      if (t === '#AMB') needsDeepProbe = true;
+                    }
+                  }
+                }
+              } else {
+                needsDeepProbe = true;
+              }
+            } else {
+              needsDeepProbe = true;
+            }
+
+            if (needsDeepProbe && !tagSet.has('#AMO') && !tagSet.has('#AMG')) {
+              const sample = new Uint8Array(
+                await parsedIso.file
+                  .slice(absBase, absBase + Math.min(entry.size, 256 * 1024))
+                  .arrayBuffer(),
+              );
+              const probed = probeBudokaiContainerTags(sample);
+              for (const t of probed.tags) tagSet.add(t);
+            }
+
+            localMap[entry.index] = {
+              has3d: tagSet.has('#AMO') || tagSet.has('#AMG'),
+              hasTex: tagSet.has('#AMT'),
+              hasFx:
+                tagSet.has('#AME') ||
+                tagSet.has('#AMA') ||
+                tagSet.has('#AMN') ||
+                tagSet.has('#AMS'),
+              tags: Array.from(tagSet).sort(),
+            };
+          } catch {
+            localMap[entry.index] = { has3d: false, hasTex: false, hasFx: false, tags: [] };
+          }
+        }
+
+        if ((idx + 1) % 16 === 0 || idx === targets.length - 1) {
+          if (cancelled) return;
+          setAmbProbeMap({ ...localMap });
+          setAmbProbing({ done: idx + 1, total: targets.length });
+          await new Promise<void>((r) => window.setTimeout(r, 0));
+        }
+      }
+      if (!cancelled) setAmbProbing(null);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [step, scanCategory, parsedIso, activeScanArchive, scanSummary.visual]);
+
+  const verified3dCount = useMemo(
+    () => scanSummary.visual.filter((e) => ambProbeMap[e.index]?.has3d).length,
+    [scanSummary.visual, ambProbeMap],
+  );
+
   const filteredScanItems = useMemo(() => {
     const bucket = scanSummary[scanCategory];
     const q = scanQuery.trim().toLowerCase();
-    return bucket.filter(
-      (e) => !q || e.name.toLowerCase().includes(q) || String(e.index).includes(q),
-    );
-  }, [scanSummary, scanCategory, scanQuery]);
+    return bucket.filter((e) => {
+      if (q && !e.name.toLowerCase().includes(q) && !String(e.index).includes(q)) return false;
+      if (scanCategory === 'visual' && onlyVerified3d) {
+        const info = ambProbeMap[e.index];
+        return info ? info.has3d : e.ext === 'amo' || e.ext === 'amg';
+      }
+      return true;
+    });
+  }, [scanSummary, scanCategory, scanQuery, onlyVerified3d, ambProbeMap]);
 
   const stepOrder: FlowStep[] = ['start', 'title', 'audio', 'stages', 'scanner'];
   const handlePressStart = () => {
@@ -315,11 +485,6 @@ export function StageExplorerTab({
     const next = stepOrder[(cur + 1) % stepOrder.length];
     setStep(next);
   };
-
-  const activeScanArchive = useMemo(
-    () => isoDataAfsFiles.find((f) => f.path === scanArchivePath) ?? null,
-    [isoDataAfsFiles, scanArchivePath],
-  );
 
   return (
     <div className="space-y-6">
@@ -1234,21 +1399,52 @@ export function StageExplorerTab({
                 </div>
               </div>
 
-              <div className="flex flex-wrap gap-1.5 text-[10px] font-mono text-[#9AA8C0]">
-                {scanSummary.tagCounts.slice(0, 12).map((tc) => (
-                  <span
-                    key={tc.ext}
-                    className="rounded border border-[#1E2636] bg-[#0B0E14] px-2 py-0.5"
-                  >
-                    .{tc.ext}: {tc.count}
-                  </span>
-                ))}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1.5 text-[10px] font-mono text-[#9AA8C0]">
+                  {scanSummary.tagCounts.slice(0, 12).map((tc) => (
+                    <span
+                      key={tc.ext}
+                      className="rounded border border-[#1E2636] bg-[#0B0E14] px-2 py-0.5"
+                    >
+                      .{tc.ext}: {tc.count}
+                    </span>
+                  ))}
+                </div>
+
+                {scanCategory === 'visual' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {ambProbing && (
+                      <span className="font-mono text-[10px] text-[#60A5FA]">
+                        verificando 3D real: {ambProbing.done}/{ambProbing.total}…
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setOnlyVerified3d((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition ${
+                        onlyVerified3d
+                          ? 'border-emerald-500/60 bg-emerald-600/25 text-emerald-200'
+                          : 'border-[#263248] bg-[#161D2B] text-[#CBD5E1] hover:border-emerald-500/40'
+                      }`}
+                    >
+                      <Box className="h-3 w-3" />
+                      Só com malha 3D (#AMO/#AMG): {verified3dCount}
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="grid max-h-[50vh] grid-cols-2 gap-1.5 overflow-y-auto sm:grid-cols-3 md:grid-cols-4">
-                {filteredScanItems.slice(0, 150).map((entry) => {
-                  const is3d = ['amb', 'amo', 'amg'].includes(entry.ext);
-                  const convertible = is3d || entry.ext === 'amt';
+                {filteredScanItems.slice(0, 400).map((entry) => {
+                  const isVisualExt = ['amb', 'amo', 'amg'].includes(entry.ext);
+                  const probe = ambProbeMap[entry.index];
+                  const confirmed3d =
+                    entry.ext === 'amo' || entry.ext === 'amg' || probe?.has3d === true;
+                  const texOnly =
+                    probe?.has3d === false && (probe.hasTex || entry.ext === 'amt');
+                  const fxOnly =
+                    probe?.has3d === false && !probe.hasTex && probe.hasFx;
+                  const convertible = isVisualExt || entry.ext === 'amt';
                   const readEntry = async () => {
                     if (!parsedIso || !activeScanArchive) return null;
                     return new Uint8Array(
@@ -1263,7 +1459,11 @@ export function StageExplorerTab({
                   return (
                     <div
                       key={entry.index}
-                      className="flex items-center justify-between gap-1 rounded border border-[#1E2636] bg-[#0B0E14] px-2 py-1.5 font-mono text-[11px] text-[#CBD5E1]"
+                      className={`flex items-center justify-between gap-1 rounded border px-2 py-1.5 font-mono text-[11px] ${
+                        confirmed3d
+                          ? 'border-emerald-500/35 bg-[#0B1412] text-[#E6ECF5]'
+                          : 'border-[#1E2636] bg-[#0B0E14] text-[#CBD5E1]'
+                      }`}
                     >
                       <button
                         type="button"
@@ -1283,9 +1483,15 @@ export function StageExplorerTab({
                           })();
                         }}
                         className="flex min-w-0 flex-1 items-center gap-1 text-left hover:text-white"
-                        title={`${entry.name} (${formatBytes(entry.size)})`}
+                        title={`${entry.name} (${formatBytes(entry.size)})${probe?.tags.length ? ` • ${probe.tags.join(' ')}` : ''}`}
                       >
-                        {convertible && <Sparkles className="h-3 w-3 shrink-0 text-[#60A5FA]" />}
+                        {confirmed3d && <Box className="h-3 w-3 shrink-0 text-emerald-400" />}
+                        {!confirmed3d && texOnly && (
+                          <ImageIcon className="h-3 w-3 shrink-0 text-cyan-400" />
+                        )}
+                        {!confirmed3d && !texOnly && convertible && (
+                          <Sparkles className="h-3 w-3 shrink-0 text-[#60A5FA]" />
+                        )}
                         <span className="truncate">{entry.name}</span>
                       </button>
                       <button
@@ -1296,7 +1502,7 @@ export function StageExplorerTab({
                       >
                         Códigos
                       </button>
-                      {is3d && (
+                      {confirmed3d ? (
                         <button
                           type="button"
                           onClick={() => {
@@ -1309,12 +1515,33 @@ export function StageExplorerTab({
                               );
                             })();
                           }}
-                          className="shrink-0 rounded bg-emerald-600/25 px-1.5 py-0.5 text-[10px] font-sans font-semibold text-emerald-300 hover:bg-emerald-600/45"
+                          className="shrink-0 rounded bg-emerald-600/30 px-1.5 py-0.5 text-[10px] font-sans font-semibold text-emerald-200 hover:bg-emerald-600/50"
                           title={`Converter e abrir ${entry.name} direto no Estúdio 3D`}
                         >
                           3D
                         </button>
-                      )}
+                      ) : texOnly ? (
+                        <span
+                          className="shrink-0 rounded bg-cyan-500/15 px-1.5 py-0.5 text-[9px] font-sans font-medium text-cyan-300"
+                          title="Contém apenas texturas #AMT (abra no Conversor PS2)"
+                        >
+                          Tex
+                        </span>
+                      ) : fxOnly ? (
+                        <span
+                          className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-sans font-medium text-amber-300"
+                          title={`Efeitos/animação sem malha 3D (${probe?.tags.join(', ')})`}
+                        >
+                          Ef/An
+                        </span>
+                      ) : isVisualExt && probe ? (
+                        <span
+                          className="shrink-0 rounded bg-[#161D2B] px-1.5 py-0.5 text-[9px] font-sans text-[#7F8EA8]"
+                          title="Contêiner #AMB sem #AMO/#AMG detectado"
+                        >
+                          AMB
+                        </span>
+                      ) : null}
                       <span className="shrink-0 text-[9px] text-[#6B7A94]">
                         {Math.round(entry.size / 1024)}K
                       </span>
