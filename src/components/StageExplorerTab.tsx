@@ -1,0 +1,1095 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowRight,
+  Box,
+  Cpu,
+  Download,
+  Film,
+  FolderArchive,
+  Image as ImageIcon,
+  Layers,
+  MapPin,
+  Music,
+  Play,
+  ScanSearch,
+  Search,
+  Sparkles,
+  Volume2,
+} from 'lucide-react';
+import type { DiscOverviewResponse } from '../types.ts';
+import { parseAfs, type AfsEntry, type AfsSource } from '../utils/afs.ts';
+import type { IsoFileEntry, ParsedIso } from '../utils/iso9660.ts';
+import {
+  BUDOKAI3_STAGE_SLOTS,
+  classifyAfsEntries,
+  describeBlockTag,
+  scanBlockSignatures,
+  type AssetCategory,
+  type BlockSignatureScan,
+  type DocumentedStageSlot,
+} from '../utils/stages.ts';
+
+type FlowStep = 'start' | 'title' | 'audio' | 'stages' | 'scanner';
+type StageDetailTab = 'files' | 'visual' | 'effects' | 'audio';
+
+interface StageExplorerTabProps {
+  parsedIso: ParsedIso | null;
+  discData: DiscOverviewResponse | null;
+  onOpenAfsFromIso: (entry: IsoFileEntry) => void;
+  onOpenInConverter: (name: string, bytes: Uint8Array) => void;
+  onOpenModule: (name: string) => void;
+  onGoTab: (tab: 'iso' | 'afs' | 'converter' | 'studio' | 'overview' | 'modules' | 'cache') => void;
+}
+
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+function formatBytes(n: number): string {
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n} B`;
+}
+
+export function StageExplorerTab({
+  parsedIso,
+  discData,
+  onOpenAfsFromIso,
+  onOpenInConverter,
+  onOpenModule,
+  onGoTab,
+}: StageExplorerTabProps) {
+  const [step, setStep] = useState<FlowStep>('stages');
+  const [selectedStage, setSelectedStage] = useState<DocumentedStageSlot>(BUDOKAI3_STAGE_SLOTS[0]);
+  const [detailTab, setDetailTab] = useState<StageDetailTab>('files');
+
+  // Cached AFS entry lists from the loaded ISO
+  const [cmnAfsEntry, setCmnAfsEntry] = useState<IsoFileEntry | null>(null);
+  const [cmnEntries, setCmnEntries] = useState<AfsEntry[]>([]);
+  const [cmnLoading, setCmnLoading] = useState(false);
+
+  // Live signature scan of the currently selected stage slot
+  const [stageScan, setStageScan] = useState<BlockSignatureScan | null>(null);
+  const [stageRawBytes, setStageRawBytes] = useState<Uint8Array | null>(null);
+  const [stageScanError, setStageScanError] = useState<string | null>(null);
+  const [stageScanning, setStageScanning] = useState(false);
+
+  // Full archive scanner state (Step: scanner)
+  const [scanArchivePath, setScanArchivePath] = useState<string>('');
+  const [scanEntries, setScanEntries] = useState<AfsEntry[]>([]);
+  const [scanLoading, setScanLoading] = useState(false);
+  const [scanCategory, setScanCategory] = useState<AssetCategory>('visual');
+  const [scanQuery, setScanQuery] = useState('');
+  const [scanError, setScanError] = useState<string | null>(null);
+
+  // Automatically locate and index DATA_CMN.AFS whenever an ISO is loaded
+  useEffect(() => {
+    if (!parsedIso) {
+      setCmnAfsEntry(null);
+      setCmnEntries([]);
+      setStageScan(null);
+      setStageRawBytes(null);
+      setScanEntries([]);
+      return;
+    }
+
+    const cmn = parsedIso.files.find((f) => f.name.toUpperCase() === 'DATA_CMN.AFS') ?? null;
+    setCmnAfsEntry(cmn);
+    if (!cmn) return;
+
+    let cancelled = false;
+    setCmnLoading(true);
+    void (async () => {
+      try {
+        const baseSlice = parsedIso.file.slice(cmn.offset, cmn.offset + cmn.size);
+        const source: AfsSource = {
+          name: cmn.name,
+          size: cmn.size,
+          isoPath: cmn.path,
+          slice: (s, e) => baseSlice.slice(s, e),
+        };
+        const entries = await parseAfs(source);
+        if (!cancelled) setCmnEntries(entries);
+      } catch {
+        if (!cancelled) setCmnEntries([]);
+      } finally {
+        if (!cancelled) setCmnLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [parsedIso]);
+
+  // Scan the selected stage's real binary slot inside DATA_CMN.AFS
+  useEffect(() => {
+    setStageScan(null);
+    setStageRawBytes(null);
+    setStageScanError(null);
+    if (!parsedIso || !cmnAfsEntry || cmnEntries.length === 0) return;
+
+    const afsEntry = cmnEntries.find((e) => e.index === selectedStage.binIndex);
+    if (!afsEntry || afsEntry.size === 0) {
+      setStageScanError(
+        `Índice #${selectedStage.binIndex} não encontrado ou vazio em DATA_CMN.AFS (${cmnEntries.length} entradas nesta ISO).`,
+      );
+      return;
+    }
+
+    let cancelled = false;
+    setStageScanning(true);
+    void (async () => {
+      try {
+        const cap = Math.min(afsEntry.size, 8 * 1024 * 1024);
+        const buf = new Uint8Array(
+          await parsedIso.file
+            .slice(
+              cmnAfsEntry.offset + afsEntry.offset,
+              cmnAfsEntry.offset + afsEntry.offset + cap,
+            )
+            .arrayBuffer(),
+        );
+        if (!cancelled) {
+          setStageRawBytes(buf);
+          setStageScan(scanBlockSignatures(buf));
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setStageScanError(err instanceof Error ? err.message : 'Erro ao ler o bloco da fase.');
+        }
+      } finally {
+        if (!cancelled) setStageScanning(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [parsedIso, cmnAfsEntry, cmnEntries, selectedStage]);
+
+  const selectedStageAfsEntry = useMemo(
+    () => cmnEntries.find((e) => e.index === selectedStage.binIndex) ?? null,
+    [cmnEntries, selectedStage],
+  );
+
+  const isoSfdFiles = useMemo(
+    () => parsedIso?.files.filter((f) => f.ext === 'sfd') ?? [],
+    [parsedIso],
+  );
+
+  const isoAfsFiles = useMemo(
+    () => parsedIso?.files.filter((f) => f.ext === 'afs') ?? [],
+    [parsedIso],
+  );
+
+  const isoLangFiles = useMemo(
+    () => isoAfsFiles.filter((f) => /LANG/i.test(f.name)),
+    [isoAfsFiles],
+  );
+
+  const isoAudioAfsFiles = useMemo(
+    () => isoAfsFiles.filter((f) => /ADX/i.test(f.name)),
+    [isoAfsFiles],
+  );
+
+  const isoDataAfsFiles = useMemo(
+    () => isoAfsFiles.filter((f) => /DATA|LANG/i.test(f.name)),
+    [isoAfsFiles],
+  );
+
+  const isoBootFile = useMemo(
+    () =>
+      parsedIso?.files.find((f) =>
+        parsedIso.systemCnf
+          ? f.name.toUpperCase() === parsedIso.systemCnf.bootExecutable.toUpperCase()
+          : /^SLUS|^SLES/i.test(f.name),
+      ) ?? null,
+    [parsedIso],
+  );
+
+  const audioModules = useMemo(
+    () =>
+      (discData?.modules ?? []).filter((m) =>
+        /amsound|libsd|sdrdrv|cri_adx|modhsyn|modmidi|modsein|modsesq/i.test(m.name),
+      ),
+    [discData],
+  );
+
+  const runArchiveScan = async (archive: IsoFileEntry) => {
+    if (!parsedIso) return;
+    setScanArchivePath(archive.path);
+    setScanLoading(true);
+    setScanError(null);
+    try {
+      const baseSlice = parsedIso.file.slice(archive.offset, archive.offset + archive.size);
+      const source: AfsSource = {
+        name: archive.name,
+        size: archive.size,
+        isoPath: archive.path,
+        slice: (s, e) => baseSlice.slice(s, e),
+      };
+      const parsed = await parseAfs(source);
+      setScanEntries(parsed);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'Erro ao escanear pacote.');
+      setScanEntries([]);
+    } finally {
+      setScanLoading(false);
+    }
+  };
+
+  const scanSummary = useMemo(() => classifyAfsEntries(scanEntries), [scanEntries]);
+
+  const filteredScanItems = useMemo(() => {
+    const bucket = scanSummary[scanCategory];
+    const q = scanQuery.trim().toLowerCase();
+    return bucket.filter(
+      (e) => !q || e.name.toLowerCase().includes(q) || String(e.index).includes(q),
+    );
+  }, [scanSummary, scanCategory, scanQuery]);
+
+  const stepOrder: FlowStep[] = ['start', 'title', 'audio', 'stages', 'scanner'];
+  const handlePressStart = () => {
+    const cur = stepOrder.indexOf(step);
+    const next = stepOrder[(cur + 1) % stepOrder.length];
+    setStep(next);
+  };
+
+  const activeScanArchive = useMemo(
+    () => isoDataAfsFiles.find((f) => f.path === scanArchivePath) ?? null,
+    [isoDataAfsFiles, scanArchivePath],
+  );
+
+  return (
+    <div className="space-y-6">
+      {/* START Flow Header */}
+      <div className="rounded-xl border border-[#1E2636] bg-[#111620] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <MapPin className="mt-0.5 h-5 w-5 shrink-0 text-[#60A5FA]" />
+            <div>
+              <h2 className="text-sm font-semibold text-[#E6ECF5]">
+                Mapa de Etapas &amp; Fases do Jogo (START → Seleção de Fase → Tudo da Fase)
+              </h2>
+              <p className="mt-1 text-xs leading-relaxed text-[#8D9CB5]">
+                Navegue pelo fluxo real do disco: boot (<code className="font-mono">SYSTEM.CNF</code>
+                ), abertura/menus, áudio, as <strong className="text-[#CBD5E1]">13 fases</strong>{' '}
+                documentadas em <code className="font-mono">DATA_CMN.AFS</code> (
+                <code className="font-mono">#3970–#3982</code>) e o scanner real de blocos de{' '}
+                <strong className="text-[#CBD5E1]">visual, efeitos e movimentação</strong>.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handlePressStart}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-semibold tracking-wide text-white transition hover:bg-[#3B82F6]"
+          >
+            <Play className="h-3.5 w-3.5 fill-current" />
+            START • Próxima Etapa
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {/* Step sub-menu */}
+        <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+          {(
+            [
+              { id: 'start' as const, num: '00', label: 'Start / Boot', sub: 'CNF, ELF e IRX', icon: Cpu },
+              { id: 'title' as const, num: '01', label: 'Abertura & Menus', sub: '.SFD e LANG_*.AFS', icon: Film },
+              { id: 'audio' as const, num: '02', label: 'Áudio & Vozes', sub: 'ADX_*.AFS e SPU2', icon: Volume2 },
+              { id: 'stages' as const, num: '03', label: 'Fases / Arenas', sub: '13 slots #3970–3982', icon: MapPin },
+              { id: 'scanner' as const, num: '04', label: 'Scanner de Blocos', sub: 'Visual, efeitos e som', icon: ScanSearch },
+            ]
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = step === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setStep(item.id)}
+                className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-left transition ${
+                  active
+                    ? 'border-[#3B82F6] bg-[#172135] text-white'
+                    : 'border-[#1E2636] bg-[#0B0E14] text-[#9AA8C0] hover:border-[#2C3A54] hover:text-[#E6ECF5]'
+                }`}
+              >
+                <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${active ? 'text-[#60A5FA]' : 'text-[#5C6A82]'}`} />
+                <div className="min-w-0">
+                  <div className="font-mono text-[10px] text-[#60A5FA]">ETAPA {item.num}</div>
+                  <div className="truncate text-xs font-semibold">{item.label}</div>
+                  <div className="truncate text-[10px] text-[#6B7A94]">{item.sub}</div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {!parsedIso && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+            <span>
+              Abra o arquivo <code className="font-mono">.ISO</code> na aba{' '}
+              <strong>ISO PS2</strong> para ler automaticamente todos os blocos reais, assinaturas
+              internas, tamanhos e prévias de cada fase.
+            </span>
+            <button
+              type="button"
+              onClick={() => onGoTab('iso')}
+              className="rounded-md bg-amber-500/20 px-3 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+            >
+              Ir para ISO PS2
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* STEP 00: START / BOOT */}
+      {step === 'start' && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="rounded-xl border border-[#1E2636] bg-[#111620] p-5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#9AA8C0]">
+              Etapa 00 — Sequência de Inicialização (Botão Power / START)
+            </h3>
+            <div className="mt-4 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between rounded-lg border border-[#1E2636] bg-[#0B0E14] px-3.5 py-2.5">
+                <div>
+                  <div className="font-mono font-semibold text-[#E6ECF5]">/SYSTEM.CNF</div>
+                  <div className="text-[11px] text-[#7F8EA8]">
+                    Aponta para o executável principal ({discData?.systemCnf.bootExecutable ?? 'SLUS_209.98'})
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onGoTab('overview')}
+                  className="rounded border border-[#263248] bg-[#161D2B] px-2.5 py-1 text-[11px] text-[#93C5FD] hover:border-[#3B82F6]"
+                >
+                  Abrir Boot
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border border-[#1E2636] bg-[#0B0E14] px-3.5 py-2.5">
+                <div>
+                  <div className="font-mono font-semibold text-[#E6ECF5]">
+                    {isoBootFile?.path ?? '/SLUS_209.98'}
+                  </div>
+                  <div className="text-[11px] text-[#7F8EA8]">
+                    {isoBootFile
+                      ? `ELF principal • LBA ${isoBootFile.lba} • ${formatBytes(isoBootFile.size)}`
+                      : 'Código principal compilado do jogo (presente na ISO).'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onGoTab('iso')}
+                  className="rounded border border-[#263248] bg-[#161D2B] px-2.5 py-1 text-[11px] text-[#93C5FD] hover:border-[#3B82F6]"
+                >
+                  Ver na ISO
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border border-[#1E2636] bg-[#0B0E14] px-3.5 py-2.5">
+                <div>
+                  <div className="font-mono font-semibold text-[#E6ECF5]">/CACHE.LST</div>
+                  <div className="text-[11px] text-[#7F8EA8]">
+                    Lista os pacotes grandes (.AFS/.SFD) pré-mapeados pelo disco.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onGoTab('cache')}
+                  className="rounded border border-[#263248] bg-[#161D2B] px-2.5 py-1 text-[11px] text-[#93C5FD] hover:border-[#3B82F6]"
+                >
+                  Ver Regras
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[#1E2636] bg-[#111620] p-5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#9AA8C0]">
+              Drivers Carregados no Boot ({discData?.modules.length ?? 0} módulos .IRX)
+            </h3>
+            <div className="mt-3 max-h-64 space-y-1.5 overflow-y-auto">
+              {(discData?.modules ?? []).map((mod) => (
+                <button
+                  key={mod.name}
+                  type="button"
+                  onClick={() => onOpenModule(mod.name)}
+                  className="flex w-full items-center justify-between rounded-lg border border-[#1E2636] bg-[#0B0E14] px-3 py-2 text-left text-xs transition hover:border-[#3B82F6]"
+                >
+                  <div>
+                    <div className="font-mono font-medium text-[#E6ECF5]">{mod.name}</div>
+                    <div className="text-[10px] text-[#7F8EA8]">{mod.role}</div>
+                  </div>
+                  <span className="font-mono text-[10px] text-[#60A5FA]">
+                    {formatBytes(mod.size)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* STEP 01: TITLE / OPENING / MENUS */}
+      {step === 'title' && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="rounded-xl border border-[#1E2636] bg-[#111620] p-5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#9AA8C0]">
+              Vídeos de Abertura, Tela Título &amp; Encerramento (.SFD)
+            </h3>
+            {isoSfdFiles.length === 0 ? (
+              <p className="mt-3 text-xs text-[#6B7A94]">
+                Carregue a ISO para listar os vídeos Sofdec MPEG (OPENING.SFD, DBZ2OPUS.SFD,
+                DBZ2OPEU.SFD, ENDING00.SFD).
+              </p>
+            ) : (
+              <div className="mt-3 space-y-2">
+                {isoSfdFiles.map((sfd) => (
+                  <div
+                    key={sfd.path}
+                    className="flex items-center justify-between rounded-lg border border-[#1E2636] bg-[#0B0E14] px-3.5 py-2.5 text-xs"
+                  >
+                    <div>
+                      <div className="font-mono font-semibold text-[#E6ECF5]">{sfd.name}</div>
+                      <div className="text-[11px] text-[#7F8EA8]">
+                        LBA {sfd.lba} • {formatBytes(sfd.size)} • CRI Sofdec MPEG
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onGoTab('iso')}
+                      className="rounded border border-[#263248] bg-[#161D2B] px-2.5 py-1 text-[11px] text-[#93C5FD] hover:border-[#3B82F6]"
+                    >
+                      Inspecionar
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-[#1E2636] bg-[#111620] p-5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#9AA8C0]">
+              Menus, Fontes, Textos &amp; Telas de Interface (LANG_*.AFS)
+            </h3>
+            {isoLangFiles.length === 0 ? (
+              <p className="mt-3 text-xs text-[#6B7A94]">
+                Carregue a ISO para abrir LANG_USA.AFS e LANG_JPN.AFS direto no Extrator AFS.
+              </p>
+            ) : (
+              <div className="mt-3 space-y-2">
+                {isoLangFiles.map((lang) => (
+                  <div
+                    key={lang.path}
+                    className="flex items-center justify-between rounded-lg border border-[#1E2636] bg-[#0B0E14] px-3.5 py-2.5 text-xs"
+                  >
+                    <div>
+                      <div className="font-mono font-semibold text-[#E6ECF5]">{lang.name}</div>
+                      <div className="text-[11px] text-[#7F8EA8]">
+                        LBA {lang.lba} • {formatBytes(lang.size)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenAfsFromIso(lang)}
+                      className="inline-flex items-center gap-1 rounded bg-[#2563EB] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#3B82F6]"
+                    >
+                      <FolderArchive className="h-3 w-3" />
+                      Explorar AFS
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* STEP 02: AUDIO */}
+      {step === 'audio' && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="rounded-xl border border-[#1E2636] bg-[#111620] p-5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#9AA8C0]">
+              Pacotes de Voz, Música &amp; Efeitos (ADX_*.AFS)
+            </h3>
+            {isoAudioAfsFiles.length === 0 ? (
+              <p className="mt-3 text-xs text-[#6B7A94]">
+                Carregue a ISO para ouvir e converter faixas .ADX em .WAV direto no Extrator AFS.
+              </p>
+            ) : (
+              <div className="mt-3 space-y-2">
+                {isoAudioAfsFiles.map((adx) => (
+                  <div
+                    key={adx.path}
+                    className="flex items-center justify-between rounded-lg border border-[#1E2636] bg-[#0B0E14] px-3.5 py-2.5 text-xs"
+                  >
+                    <div>
+                      <div className="font-mono font-semibold text-[#E6ECF5]">{adx.name}</div>
+                      <div className="text-[11px] text-[#7F8EA8]">
+                        LBA {adx.lba} • {formatBytes(adx.size)} • Áudio CRI ADX
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenAfsFromIso(adx)}
+                      className="inline-flex items-center gap-1 rounded bg-[#2563EB] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#3B82F6]"
+                    >
+                      <Music className="h-3 w-3" />
+                      Ouvir / Extrair
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-[#1E2636] bg-[#111620] p-5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#9AA8C0]">
+              Módulos de Áudio &amp; Sintetizador PS2 (.IRX)
+            </h3>
+            <div className="mt-3 space-y-1.5">
+              {audioModules.map((mod) => (
+                <button
+                  key={mod.name}
+                  type="button"
+                  onClick={() => onOpenModule(mod.name)}
+                  className="flex w-full items-center justify-between rounded-lg border border-[#1E2636] bg-[#0B0E14] px-3 py-2 text-left text-xs transition hover:border-[#3B82F6]"
+                >
+                  <div>
+                    <div className="font-mono font-medium text-[#E6ECF5]">{mod.name}</div>
+                    <div className="text-[10px] text-[#7F8EA8]">{mod.role}</div>
+                  </div>
+                  <span className="font-mono text-[10px] text-[#60A5FA]">
+                    {formatBytes(mod.size)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* STEP 03: STAGES / ARENAS */}
+      {step === 'stages' && (
+        <div className="grid grid-cols-1 gap-6 xl:grid-cols-[360px_1fr]">
+          {/* Stage list */}
+          <div className="rounded-xl border border-[#1E2636] bg-[#111620] p-4">
+            <div className="flex items-center justify-between gap-2 pb-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#9AA8C0]">
+                Selecione uma Fase (13 Arenas)
+              </h3>
+              {cmnLoading && <span className="text-[10px] text-[#60A5FA]">lendo AFS…</span>}
+            </div>
+            <div className="max-h-[60vh] space-y-1.5 overflow-y-auto pr-1">
+              {BUDOKAI3_STAGE_SLOTS.map((slot) => {
+                const active = selectedStage.id === slot.id;
+                const realEntry = cmnEntries.find((e) => e.index === slot.binIndex);
+                return (
+                  <button
+                    key={slot.id}
+                    type="button"
+                    onClick={() => setSelectedStage(slot)}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2.5 text-left transition ${
+                      active
+                        ? 'border-[#3B82F6] bg-[#172135] text-white'
+                        : 'border-[#1E2636] bg-[#0B0E14] text-[#CBD5E1] hover:border-[#2C3A54]'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold">{slot.label}</div>
+                      <div className="mt-0.5 font-mono text-[10px] text-[#6B7A94]">
+                        {slot.afsName} #{slot.binIndex} • {slot.englishName}
+                      </div>
+                    </div>
+                    {realEntry ? (
+                      <span className="shrink-0 font-mono text-[10px] text-emerald-300">
+                        .{realEntry.ext}
+                      </span>
+                    ) : (
+                      <span className="shrink-0 font-mono text-[10px] text-[#5C6A82]">
+                        #{slot.binIndex}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="mt-3 text-[10px] leading-relaxed text-[#6B7A94]">
+              Os índices <code className="font-mono">#3970–#3982</code> correspondem às entradas
+              documentadas de prévia/fase em <code className="font-mono">DATA_CMN.AFS</code>.
+              Algumas edições/regiões podem deslocar índices — use a etapa{' '}
+              <strong>04. Scanner de Blocos</strong> para mapear 100% da sua ISO.
+            </p>
+          </div>
+
+          {/* Selected Stage Complete Panel */}
+          <div className="rounded-xl border border-[#1E2636] bg-[#111620]">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2636] px-5 py-4">
+              <div>
+                <div className="font-mono text-[11px] text-[#60A5FA]">
+                  {selectedStage.afsName} • ÍNDICE #{selectedStage.binIndex}
+                </div>
+                <h3 className="mt-0.5 text-base font-semibold text-[#E6ECF5]">
+                  {selectedStage.label}
+                </h3>
+                <p className="text-xs text-[#7F8EA8]">{selectedStage.englishName}</p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {stageRawBytes && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenInConverter(
+                          `DATA_CMN_${selectedStage.binIndex}.${selectedStageAfsEntry?.ext ?? 'bin'}`,
+                          stageRawBytes,
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Converter 3D / PNG
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadBlob(
+                          new Blob([stageRawBytes.slice()], { type: 'application/octet-stream' }),
+                          `${String(selectedStage.binIndex).padStart(4, '0')}.${selectedStageAfsEntry?.ext ?? 'bin'}`,
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#263248] bg-[#161D2B] px-3 py-1.5 text-xs font-medium text-[#E6ECF5] hover:border-[#3B82F6]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Baixar
+                    </button>
+                  </>
+                )}
+                {cmnAfsEntry && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenAfsFromIso(cmnAfsEntry)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#2563EB]/50 bg-[#1D4ED8]/20 px-3 py-1.5 text-xs font-medium text-[#93C5FD] hover:bg-[#1D4ED8]/35"
+                  >
+                    <FolderArchive className="h-3.5 w-3.5" />
+                    Abrir DATA_CMN.AFS
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Stage sub-tabs */}
+            <div className="flex flex-wrap gap-1 border-b border-[#1E2636] px-5 py-2.5">
+              {(
+                [
+                  { id: 'files' as const, label: 'Arquivos', icon: Layers },
+                  { id: 'visual' as const, label: 'Visual & 3D', icon: Box },
+                  { id: 'effects' as const, label: 'Efeitos & Movimentação', icon: Sparkles },
+                  { id: 'audio' as const, label: 'Áudio & Drivers', icon: Volume2 },
+                ]
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = detailTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setDetailTab(tab.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                      active
+                        ? 'bg-[#2563EB] text-white'
+                        : 'text-[#8D9CB5] hover:bg-[#192232] hover:text-white'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="p-5">
+              {stageScanning ? (
+                <div className="text-xs text-[#7F8EA8]">
+                  Lendo e escaneando assinaturas reais da entrada #{selectedStage.binIndex}…
+                </div>
+              ) : detailTab === 'files' ? (
+                <div className="space-y-4">
+                  {stageScanError ? (
+                    <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 p-3 text-xs text-amber-200">
+                      {stageScanError}
+                    </div>
+                  ) : !parsedIso ? (
+                    <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-4 text-xs text-[#8D9CB5]">
+                      Abra a ISO na aba <strong>ISO PS2</strong> para ler o tamanho real, offset e
+                      assinatura binária de{' '}
+                      <code className="font-mono text-[#CBD5E1]">
+                        {selectedStage.afsName} #{selectedStage.binIndex}
+                      </code>
+                      .
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+                      <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3">
+                        <div className="text-[10px] uppercase text-[#6B7A94]">Entrada</div>
+                        <div className="mt-1 font-mono font-semibold text-[#E6ECF5]">
+                          {selectedStageAfsEntry?.name ?? `#${selectedStage.binIndex}`}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3">
+                        <div className="text-[10px] uppercase text-[#6B7A94]">Assinatura</div>
+                        <div className="mt-1 font-mono font-semibold text-[#60A5FA]">
+                          {stageScan?.rootTag ?? '—'}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3">
+                        <div className="text-[10px] uppercase text-[#6B7A94]">Tamanho</div>
+                        <div className="mt-1 font-mono text-[#E6ECF5]">
+                          {selectedStageAfsEntry ? formatBytes(selectedStageAfsEntry.size) : '—'}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3">
+                        <div className="text-[10px] uppercase text-[#6B7A94]">Offset no AFS</div>
+                        <div className="mt-1 font-mono text-[#CBD5E1]">
+                          {selectedStageAfsEntry
+                            ? `0x${selectedStageAfsEntry.offset.toString(16).toUpperCase()}`
+                            : '—'}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="rounded-lg border border-[#1E2636] bg-[#0B0E14] p-4 text-xs text-[#9AA8C0]">
+                    <div className="font-semibold text-[#E6ECF5]">Arquivos associados à fase</div>
+                    <p className="mt-1 leading-relaxed">{selectedStage.note}</p>
+                    <p className="mt-1 text-[11px] text-[#6B7A94]">
+                      Pacotes principais usados em conjunto:{' '}
+                      <code className="font-mono text-[#CBD5E1]">DATA_CMN.AFS</code> (geometria,
+                      texturas, efeitos), <code className="font-mono text-[#CBD5E1]">DATA_USA.AFS</code>{' '}
+                      (recursos da edição USA) e{' '}
+                      <code className="font-mono text-[#CBD5E1]">ADX_USA.AFS</code> (áudio).
+                    </p>
+                  </div>
+                </div>
+              ) : detailTab === 'visual' ? (
+                <div className="space-y-4 text-xs">
+                  <p className="text-[#9AA8C0]">
+                    Se esta entrada contiver blocos <code className="font-mono text-[#CBD5E1]">#AMB</code>,{' '}
+                    <code className="font-mono text-[#CBD5E1]">#AMO</code>,{' '}
+                    <code className="font-mono text-[#CBD5E1]">#AMG</code> ou{' '}
+                    <code className="font-mono text-[#CBD5E1]">#AMT</code>, o conversor extrai
+                    malhas 3D e texturas PNG diretamente para edição no{' '}
+                    <strong>Estúdio 3D</strong>.
+                  </p>
+                  {stageScan && stageScan.tagSummary.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {stageScan.tagSummary.map((t) => (
+                        <span
+                          key={t.tag}
+                          className="rounded-md border border-[#263248] bg-[#0B0E14] px-2.5 py-1 font-mono text-[11px] text-[#CBD5E1]"
+                        >
+                          <strong className="text-[#60A5FA]">{t.tag}</strong> × {t.count}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={!stageRawBytes}
+                      onClick={() => {
+                        if (!stageRawBytes) return;
+                        onOpenInConverter(
+                          `DATA_CMN_${selectedStage.binIndex}.${selectedStageAfsEntry?.ext ?? 'bin'}`,
+                          stageRawBytes,
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Abrir no Conversor PS2
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onGoTab('studio')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#263248] bg-[#161D2B] px-3.5 py-2 text-xs font-medium text-[#E6ECF5] hover:border-[#3B82F6]"
+                    >
+                      <Box className="h-3.5 w-3.5" />
+                      Ir para Estúdio 3D
+                    </button>
+                  </div>
+                </div>
+              ) : detailTab === 'effects' ? (
+                <div className="space-y-4 text-xs">
+                  {!stageScan ? (
+                    <p className="text-[#6B7A94]">
+                      Carregue a ISO para escanear os sub-blocos internos e identificadores ASCII
+                      de efeitos, partes e movimentação desta entrada.
+                    </p>
+                  ) : (
+                    <>
+                      <div>
+                        <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#9AA8C0]">
+                          Sub-blocos detectados no arquivo ({stageScan.subBlocks.length})
+                        </div>
+                        {stageScan.tagSummary.length === 0 ? (
+                          <p className="text-[#6B7A94]">
+                            Nenhum marcador <code className="font-mono">#XXX</code> alinhado a 16
+                            bytes encontrado nesta entrada.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {stageScan.tagSummary.map((item) => (
+                              <div
+                                key={item.tag}
+                                className="flex items-center justify-between rounded-lg border border-[#1E2636] bg-[#0B0E14] px-3 py-2"
+                              >
+                                <div>
+                                  <span className="font-mono font-semibold text-[#60A5FA]">
+                                    {item.tag}
+                                  </span>
+                                  <span className="ml-2 text-[#9AA8C0]">
+                                    {describeBlockTag(item.tag)}
+                                  </span>
+                                </div>
+                                <span className="font-mono text-emerald-300">× {item.count}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#9AA8C0]">
+                          Nomes / códigos internos encontrados ({stageScan.internalNames.length})
+                        </div>
+                        {stageScan.internalNames.length === 0 ? (
+                          <p className="text-[#6B7A94]">
+                            Nenhum identificador ASCII em maiúsculas detectado neste bloco (use o{' '}
+                            <strong>Scanner de Blocos</strong> para procurar em todo o AFS).
+                          </p>
+                        ) : (
+                          <div className="flex max-h-48 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-[#1E2636] bg-[#0B0E14] p-3">
+                            {stageScan.internalNames.map((name) => (
+                              <span
+                                key={name}
+                                className="rounded bg-[#161D2B] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1]"
+                              >
+                                {name}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-3 text-xs">
+                  <p className="text-[#9AA8C0]">
+                    Músicas, vozes e efeitos sonoros usados durante a fase ficam nos pacotes{' '}
+                    <code className="font-mono text-[#CBD5E1]">ADX_*.AFS</code> e rodam através dos
+                    drivers abaixo.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {isoAudioAfsFiles.map((adx) => (
+                      <button
+                        key={adx.path}
+                        type="button"
+                        onClick={() => onOpenAfsFromIso(adx)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#3B82F6]"
+                      >
+                        <Music className="h-3.5 w-3.5" />
+                        Abrir {adx.name}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    {audioModules.map((mod) => (
+                      <button
+                        key={mod.name}
+                        type="button"
+                        onClick={() => onOpenModule(mod.name)}
+                        className="flex items-center justify-between rounded-lg border border-[#1E2636] bg-[#0B0E14] px-3 py-2 text-left hover:border-[#3B82F6]"
+                      >
+                        <span className="font-mono text-[#E6ECF5]">{mod.name}</span>
+                        <span className="text-[10px] text-[#7F8EA8]">ver ELF</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* STEP 04: FULL REAL ARCHIVE SCANNER */}
+      {step === 'scanner' && (
+        <div className="rounded-xl border border-[#1E2636] bg-[#111620] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-[#E6ECF5]">
+                Scanner Real por Categoria (Visual, Texturas, Efeitos/Movimentação e Som)
+              </h3>
+              <p className="mt-0.5 text-xs text-[#7F8EA8]">
+                Lê o cabeçalho binário real de cada arquivo dentro do .AFS da ISO — nada é
+                inventado.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {isoDataAfsFiles.map((arch) => {
+                const active = scanArchivePath === arch.path;
+                return (
+                  <button
+                    key={arch.path}
+                    type="button"
+                    onClick={() => void runArchiveScan(arch)}
+                    className={`rounded-md border px-2.5 py-1.5 font-mono text-xs transition ${
+                      active
+                        ? 'border-[#3B82F6] bg-[#2563EB] text-white'
+                        : 'border-[#263248] bg-[#161D2B] text-[#CBD5E1] hover:border-[#3B82F6]'
+                    }`}
+                  >
+                    {arch.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {scanError && (
+            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
+              {scanError}
+            </div>
+          )}
+
+          {scanLoading ? (
+            <div className="py-8 text-center text-xs text-[#7F8EA8]">
+              Escaneando todas as entradas de {activeScanArchive?.name}…
+            </div>
+          ) : scanEntries.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-[#263248] bg-[#0B0E14] px-6 py-10 text-center text-xs text-[#7F8EA8]">
+              {parsedIso
+                ? 'Escolha um pacote acima (DATA_CMN.AFS, DATA_USA.AFS, LANG_USA.AFS…) para classificar todos os arquivos por categoria.'
+                : 'Abra a ISO primeiro na aba ISO PS2.'}
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      ['visual', `Visual / 3D (${scanSummary.visual.length})`, Box],
+                      ['textures', `Texturas #AMT (${scanSummary.textures.length})`, ImageIcon],
+                      ['effects', `Efeitos / Mov. (${scanSummary.effects.length})`, Sparkles],
+                      ['audio', `Áudio / Vídeo (${scanSummary.audio.length})`, Music],
+                      ['other', `Outros (${scanSummary.other.length})`, Layers],
+                    ] as const
+                  ).map(([id, label, Icon]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setScanCategory(id)}
+                      className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                        scanCategory === id
+                          ? 'bg-[#2563EB] text-white'
+                          : 'bg-[#161D2B] text-[#8D9CB5] hover:text-white'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative w-48">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#6B7A94]" />
+                  <input
+                    type="text"
+                    value={scanQuery}
+                    onChange={(e) => setScanQuery(e.target.value)}
+                    placeholder="Buscar índice/ext..."
+                    className="w-full rounded-md border border-[#1E2636] bg-[#0B0E14] py-1 pl-8 pr-2.5 text-xs text-[#E6ECF5] outline-none focus:border-[#2B6CF5]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5 text-[10px] font-mono text-[#9AA8C0]">
+                {scanSummary.tagCounts.slice(0, 12).map((tc) => (
+                  <span
+                    key={tc.ext}
+                    className="rounded border border-[#1E2636] bg-[#0B0E14] px-2 py-0.5"
+                  >
+                    .{tc.ext}: {tc.count}
+                  </span>
+                ))}
+              </div>
+
+              <div className="grid max-h-[50vh] grid-cols-2 gap-1.5 overflow-y-auto sm:grid-cols-3 md:grid-cols-5">
+                {filteredScanItems.slice(0, 150).map((entry) => {
+                  const convertible = ['amb', 'amo', 'amg', 'amt'].includes(entry.ext);
+                  return (
+                    <div
+                      key={entry.index}
+                      className="flex items-center justify-between gap-1 rounded border border-[#1E2636] bg-[#0B0E14] px-2 py-1.5 font-mono text-[11px] text-[#CBD5E1]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!parsedIso || !activeScanArchive) return;
+                          void (async () => {
+                            const buf = new Uint8Array(
+                              await parsedIso.file
+                                .slice(
+                                  activeScanArchive.offset + entry.offset,
+                                  activeScanArchive.offset + entry.offset + entry.size,
+                                )
+                                .arrayBuffer(),
+                            );
+                            if (convertible) {
+                              onOpenInConverter(
+                                `${activeScanArchive.name.replace(/\.afs$/i, '')}_${entry.name}`,
+                                buf,
+                              );
+                            } else {
+                              downloadBlob(
+                                new Blob([buf.slice()], { type: 'application/octet-stream' }),
+                                entry.name,
+                              );
+                            }
+                          })();
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-1 text-left hover:text-white"
+                        title={`${entry.name} (${formatBytes(entry.size)})`}
+                      >
+                        {convertible && <Sparkles className="h-3 w-3 shrink-0 text-[#60A5FA]" />}
+                        <span className="truncate">{entry.name}</span>
+                      </button>
+                      <span className="shrink-0 text-[9px] text-[#6B7A94]">
+                        {Math.round(entry.size / 1024)}K
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

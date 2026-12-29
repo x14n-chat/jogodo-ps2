@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Cpu, Disc3, FolderArchive, HardDrive, Layers, Sparkles, X } from 'lucide-react';
+import { Box, Cpu, Disc3, FolderArchive, HardDrive, Layers, MapPin, Sparkles, X } from 'lucide-react';
 import type * as THREE from 'three';
 import { AfsExtractorTab } from './components/AfsExtractorTab.tsx';
 import { CacheTab } from './components/CacheTab.tsx';
@@ -12,6 +12,7 @@ import { IsoInspectorTab } from './components/IsoInspectorTab.tsx';
 import { IsoScenesBar } from './components/IsoScenesBar.tsx';
 import { ModulesTab } from './components/ModulesTab.tsx';
 import { OverviewTab } from './components/OverviewTab.tsx';
+import { StageExplorerTab } from './components/StageExplorerTab.tsx';
 import { Studio3DTab } from './components/Studio3DTab.tsx';
 import type {
   CacheEntry,
@@ -23,7 +24,7 @@ import type { AfsSource } from './utils/afs.ts';
 import { buildClientIrxSummaryList } from './utils/elf.ts';
 import type { IsoFileEntry, IsoReplacement, ParsedIso } from './utils/iso9660.ts';
 
-type ActiveTab = 'iso' | 'afs' | 'converter' | 'studio' | 'overview' | 'modules' | 'cache';
+type ActiveTab = 'iso' | 'stages' | 'afs' | 'converter' | 'studio' | 'overview' | 'modules' | 'cache';
 
 const CACHE_DESCRIPTIONS: Record<string, string> = {
   'DATA_CMN.AFS': 'Pacote AFS com recursos comuns do jogo (modelos, cenários, interface).',
@@ -313,6 +314,7 @@ export function App() {
             <nav className="flex flex-wrap items-center gap-1 rounded-lg border border-[#1E2636] bg-[#111620] p-1">
               {[
                 { id: 'iso' as const, label: 'ISO PS2', icon: Disc3 },
+                { id: 'stages' as const, label: 'Fases & Etapas', icon: MapPin },
                 { id: 'afs' as const, label: 'Extrator AFS', icon: FolderArchive },
                 { id: 'converter' as const, label: 'Conversor PS2', icon: Sparkles },
                 { id: 'studio' as const, label: 'Estúdio 3D', icon: Box },
@@ -392,6 +394,15 @@ export function App() {
             onReplaceFile={handleIsoReplace}
             onUndoReplace={handleIsoUndoReplace}
             onOpenAfsFromIso={handleOpenAfsFromIso}
+          />
+        ) : activeTab === 'stages' ? (
+          <StageExplorerTab
+            parsedIso={parsedIso}
+            discData={effectiveData}
+            onOpenAfsFromIso={handleOpenAfsFromIso}
+            onOpenInConverter={handleOpenInConverter}
+            onOpenModule={handleOpenModule}
+            onGoTab={setActiveTab}
           />
         ) : activeTab === 'afs' ? (
           <AfsExtractorTab
