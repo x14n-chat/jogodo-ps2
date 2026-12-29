@@ -220,8 +220,9 @@ export function Studio3DTab({
     texCount: number;
     colorTexCount: number;
     amgSlotCount: number;
+    amgSlotsMeta: Array<{ index: number; tris: number }>;
   } | null>(null);
-  const [ps2AmgSlot, setPs2AmgSlot] = useState<number>(0);
+  const [ps2AmgSlot, setPs2AmgSlot] = useState<number | 'auto' | 'all'>('auto');
   const [ps2FlipV, setPs2FlipV] = useState<boolean>(false);
   const [ps2Csm1, setPs2Csm1] = useState<boolean>(false);
   const [ps2NibbleSwap, setPs2NibbleSwap] = useState<boolean>(false);
@@ -1255,7 +1256,11 @@ export function Studio3DTab({
   useEffect(() => {
     if (!externalModel || lastExtReqRef.current === externalModel.requestId) return;
     lastExtReqRef.current = externalModel.requestId;
-    setPs2AmgSlot(externalModel.selectedAmgIndices?.[0] ?? 0);
+    setPs2AmgSlot(
+      externalModel.selectedAmgIndices && externalModel.selectedAmgIndices.length > 0
+        ? externalModel.selectedAmgIndices[0]
+        : 'auto',
+    );
     setPs2FlipV(false);
     setPs2Csm1(false);
     setPs2NibbleSwap(false);
@@ -1294,8 +1299,18 @@ export function Studio3DTab({
         return;
       }
 
-      const clampedSlot = Math.min(ps2AmgSlot, Math.max(0, parsed.amgSlots.length - 1));
-      const group = buildThreeGroupFromBudokai(parsed, [clampedSlot], {
+      const nonEmptySlots = parsed.amgSlots.filter((s) => s.totalTriangles > 0);
+      const selectedIndices =
+        ps2AmgSlot === 'all'
+          ? nonEmptySlots.map((s) => s.index)
+          : ps2AmgSlot === 'auto'
+            ? undefined // buildThreeGroupFromBudokai picks the largest non-empty slot automatically
+            : (() => {
+                const chosen = parsed.amgSlots.find((s) => s.index === ps2AmgSlot);
+                return chosen && chosen.totalTriangles > 0 ? [chosen.index] : undefined;
+              })();
+
+      const group = buildThreeGroupFromBudokai(parsed, selectedIndices, {
         colorMode: 'auto',
         frontSideOnly: ps2FrontOnly,
       });
@@ -1305,6 +1320,7 @@ export function Studio3DTab({
         texCount: Number(group.userData.ps2TexCount ?? 0),
         colorTexCount: Number(group.userData.ps2ColorTexCount ?? 0),
         amgSlotCount: Number(group.userData.ps2AmgSlotCount ?? parsed.amgSlots.length),
+        amgSlotsMeta: parsed.amgSlots.map((s) => ({ index: s.index, tris: s.totalTriangles })),
       });
       sceneApiRef.current.setModel(group, externalModel.name);
     } catch (err) {
@@ -1349,6 +1365,7 @@ export function Studio3DTab({
             texCount: Number(group.userData.ps2TexCount ?? 0),
             colorTexCount: Number(group.userData.ps2ColorTexCount ?? 0),
             amgSlotCount: Number(group.userData.ps2AmgSlotCount ?? parsed.amgSlots.length),
+            amgSlotsMeta: parsed.amgSlots.map((s) => ({ index: s.index, tris: s.totalTriangles })),
           });
         }
         mount(group, `${modelFile.name} (PS2)`);
@@ -1807,14 +1824,22 @@ export function Studio3DTab({
                           </span>
                           {ps2Info.amgSlotCount > 1 && (
                             <select
-                              value={ps2AmgSlot}
-                              onChange={(e) => setPs2AmgSlot(Number(e.target.value))}
+                              value={ps2AmgSlot === 'auto' || ps2AmgSlot === 'all' ? ps2AmgSlot : String(ps2AmgSlot)}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                if (v === 'auto' || v === 'all') setPs2AmgSlot(v);
+                                else setPs2AmgSlot(Number(v));
+                              }}
                               className="rounded border border-[#263248] bg-[#0B0E14] px-1.5 py-0.5 font-mono text-[10px] text-[#E6ECF5]"
-                              title="Trocar slot #AMG (variações de cabeça/malha/LOD)"
+                              title="Trocar slot #AMG (Auto escolhe o maior não-vazio; TODOS junta todas as malhas do mapa)"
                             >
-                              {Array.from({ length: ps2Info.amgSlotCount }, (_, idx) => (
-                                <option key={idx} value={idx}>
-                                  AMG_{idx}
+                              <option value="auto">Auto (maior)</option>
+                              <option value="all">
+                                TODOS ({ps2Info.amgSlotsMeta.reduce((acc, s) => acc + s.tris, 0).toLocaleString('pt-BR')}t)
+                              </option>
+                              {ps2Info.amgSlotsMeta.map((s) => (
+                                <option key={s.index} value={String(s.index)}>
+                                  AMG_{s.index} ({s.tris.toLocaleString('pt-BR')}t)
                                 </option>
                               ))}
                             </select>

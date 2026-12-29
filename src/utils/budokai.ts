@@ -423,9 +423,9 @@ function parseSubmeshStrips(
       const fw = view.getFloat32(v0 + 12, true);
 
       if (
-        isSaneFloat(fx, 5000) &&
-        isSaneFloat(fy, 5000) &&
-        isSaneFloat(fz, 5000) &&
+        isSaneFloat(fx, 100000) &&
+        isSaneFloat(fy, 100000) &&
+        isSaneFloat(fz, 100000) &&
         (Math.abs(fw - 1) < 0.05 || Math.abs(fw) < 0.001)
       ) {
         foundAny = true;
@@ -446,7 +446,7 @@ function parseSubmeshStrips(
           const u = view.getFloat32(vo + 32, true);
           const v = view.getFloat32(vo + 36, true);
 
-          if (!isSaneFloat(x, 5000) || !isSaneFloat(y, 5000) || !isSaneFloat(z, 5000)) {
+          if (!isSaneFloat(x, 100000) || !isSaneFloat(y, 100000) || !isSaneFloat(z, 100000)) {
             break;
           }
           if (!isSaneFloat(nx, 4) || !isSaneFloat(ny, 4) || !isSaneFloat(nz, 4)) {
@@ -1099,10 +1099,19 @@ export function buildThreeGroupFromBudokai(
         : 'colored'
       : requestedMode;
 
+  const nonEmptySlots = asset.amgSlots.filter((s) => s.totalTriangles > 0);
   const wanted =
     selectedAmgIndices && selectedAmgIndices.length > 0
       ? new Set(selectedAmgIndices)
-      : new Set(asset.amgSlots.slice(0, 1).map((s) => s.index));
+      : new Set(
+          nonEmptySlots.length > 0
+            ? [
+                nonEmptySlots.reduce((best, cur) =>
+                  cur.totalTriangles > best.totalTriangles ? cur : best,
+                ).index,
+              ]
+            : [],
+        );
 
   // Rich distinct palette for Colored mode / untextured or greyscale PS2 models
   const partPalette = [
@@ -1167,15 +1176,16 @@ export function buildThreeGroupFromBudokai(
     root.add(slotGroup);
   }
 
-  // Ground the model cleanly at Y = 0 and normalize scale if huge/tiny
+  // Ground the model cleanly at Y = 0 and normalize scale (wider target for horizontal maps/stages)
   const box = new THREE.Box3().setFromObject(root);
   if (!box.isEmpty()) {
     const size = new THREE.Vector3();
     box.getSize(size);
     const maxDim = Math.max(size.x, size.y, size.z);
     if (maxDim > 0) {
-      const targetHeight = 3.2;
-      const scale = targetHeight / maxDim;
+      const isWideMap = Math.max(size.x, size.z) > size.y * 1.65;
+      const targetExtent = isWideMap ? 16 : 3.2;
+      const scale = targetExtent / maxDim;
       root.scale.setScalar(scale);
       root.updateMatrixWorld(true);
       const scaledBox = new THREE.Box3().setFromObject(root);
