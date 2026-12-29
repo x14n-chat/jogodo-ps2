@@ -33,6 +33,8 @@ export interface StudioModelBridge {
   bytes: Uint8Array;
   amtBytes?: Uint8Array;
   selectedAmgIndices?: number[];
+  defaultAllAmg?: boolean;
+  appendToScene?: boolean;
   requestId: number;
 }
 

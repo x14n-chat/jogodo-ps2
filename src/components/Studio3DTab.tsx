@@ -153,6 +153,8 @@ interface Studio3DTabProps {
     bytes: Uint8Array;
     amtBytes?: Uint8Array;
     selectedAmgIndices?: number[];
+    defaultAllAmg?: boolean;
+    appendToScene?: boolean;
     requestId: number;
   } | null;
   onOpenConverter?: (name: string, bytes: Uint8Array) => void;
@@ -171,7 +173,7 @@ export function Studio3DTab({
 
   const sceneApiRef = useRef<{
     setModel: (model: THREE.Object3D, label: string, clips?: THREE.AnimationClip[]) => void;
-    addExtraModel: (obj: THREE.Object3D, label: string) => void;
+    addExtraModel: (obj: THREE.Object3D, label: string, offsetX?: number) => void;
     addPrimitive: (kind: 'box' | 'sphere' | 'cylinder' | 'plane') => void;
     duplicateSelectedPart: () => void;
     deleteSelectedPart: () => void;
@@ -260,7 +262,7 @@ export function Studio3DTab({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x0b0e14);
-    scene.fog = new THREE.Fog(0x0b0e14, 18, 65);
+    scene.fog = new THREE.Fog(0x0b0e14, 60, 240);
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const roomEnv = new RoomEnvironment();
@@ -293,11 +295,11 @@ export function Studio3DTab({
       keyLight.castShadow = true;
       keyLight.shadow.mapSize.set(1024, 1024);
       keyLight.shadow.camera.near = 0.5;
-      keyLight.shadow.camera.far = 30;
-      keyLight.shadow.camera.left = -8;
-      keyLight.shadow.camera.right = 8;
-      keyLight.shadow.camera.top = 8;
-      keyLight.shadow.camera.bottom = -8;
+      keyLight.shadow.camera.far = 60;
+      keyLight.shadow.camera.left = -16;
+      keyLight.shadow.camera.right = 16;
+      keyLight.shadow.camera.top = 16;
+      keyLight.shadow.camera.bottom = -16;
       keyLight.shadow.bias = -0.0005;
       keyLight.shadow.normalBias = 0.02;
     }
@@ -307,7 +309,7 @@ export function Studio3DTab({
     rimLight.position.set(-5, 4, -5);
     scene.add(rimLight);
 
-    let grid = new THREE.GridHelper(24, 24, 0x2f3b52, 0x1a2130);
+    let grid = new THREE.GridHelper(40, 40, 0x2f3b52, 0x1a2130);
     const applyGridOffset = (g: THREE.GridHelper) => {
       const gm = Array.isArray(g.material) ? g.material : [g.material];
       for (const m of gm) {
@@ -654,7 +656,7 @@ export function Studio3DTab({
 
       if (preset === 'day') {
         scene.background = new THREE.Color(0xc8dcf2);
-        scene.fog = new THREE.Fog(0xc8dcf2, 22, 75);
+        scene.fog = new THREE.Fog(0xc8dcf2, 70, 260);
         hemiLight.color.setHex(0xffffff);
         hemiLight.groundColor.setHex(0x889977);
         hemiLight.intensity = 1.4;
@@ -662,10 +664,10 @@ export function Studio3DTab({
         keyLight.intensity = 2.1;
         rimLight.color.setHex(0x99ccff);
         rimLight.intensity = 0.6;
-        grid = new THREE.GridHelper(24, 24, 0x6f87a3, 0x9cb4cf);
+        grid = new THREE.GridHelper(40, 40, 0x6f87a3, 0x9cb4cf);
       } else if (preset === 'contrast') {
         scene.background = new THREE.Color(0x050608);
-        scene.fog = new THREE.Fog(0x050608, 16, 55);
+        scene.fog = new THREE.Fog(0x050608, 55, 220);
         hemiLight.color.setHex(0x334466);
         hemiLight.groundColor.setHex(0x080a0f);
         hemiLight.intensity = 0.55;
@@ -673,10 +675,10 @@ export function Studio3DTab({
         keyLight.intensity = 2.6;
         rimLight.color.setHex(0x38bdf8);
         rimLight.intensity = 1.6;
-        grid = new THREE.GridHelper(24, 24, 0x2a3342, 0x131820);
+        grid = new THREE.GridHelper(40, 40, 0x2a3342, 0x131820);
       } else {
         scene.background = new THREE.Color(0x0b0e14);
-        scene.fog = new THREE.Fog(0x0b0e14, 18, 65);
+        scene.fog = new THREE.Fog(0x0b0e14, 60, 240);
         hemiLight.color.setHex(0xcfe0ff);
         hemiLight.groundColor.setHex(0x1e2433);
         hemiLight.intensity = 1.1;
@@ -684,7 +686,7 @@ export function Studio3DTab({
         keyLight.intensity = 1.8;
         rimLight.color.setHex(0x60a5fa);
         rimLight.intensity = 0.9;
-        grid = new THREE.GridHelper(24, 24, 0x2f3b52, 0x1a2130);
+        grid = new THREE.GridHelper(40, 40, 0x2f3b52, 0x1a2130);
       }
       applyGridOffset(grid);
       scene.add(grid);
@@ -756,7 +758,7 @@ export function Studio3DTab({
         setStatus(`"${label}" carregado. Clique em qualquer parte para mover com as setas 3D (G/R/S).`);
         requestRender();
       },
-      addExtraModel(obj: THREE.Object3D, label: string) {
+      addExtraModel(obj: THREE.Object3D, label: string, offsetX = 1.8) {
         if (!currentModel) {
           this.setModel(obj, label);
           return;
@@ -764,8 +766,8 @@ export function Studio3DTab({
         const wrapper = new THREE.Group();
         wrapper.name = label.replace(/\.[^.]+$/, '') || 'extra';
         wrapper.add(obj);
-        // Place neatly beside existing model
-        wrapper.position.set(1.8, 0, 0);
+        // Keep stage pieces aligned at origin; place characters/objects beside existing model
+        wrapper.position.set(offsetX, 0, 0);
         currentModel.add(wrapper);
         let firstMesh: THREE.Mesh | null = null;
         let totalTris = 0;
@@ -1251,39 +1253,113 @@ export function Studio3DTab({
     };
   }, []);
 
-  // Reset per-model PS2 controls when a brand-new externalModel arrives
+  // Reset per-model PS2 controls when a brand-new primary externalModel arrives (ignore append requests)
   const lastExtReqRef = useRef<number | null>(null);
+  const lastPrimaryModelRef = useRef<NonNullable<Studio3DTabProps['externalModel']> | null>(null);
+  const lastAppendedReqRef = useRef<number | null>(null);
+  const lastMountedReqRef = useRef<number | null>(null);
+  const lastOptionsKeyRef = useRef<string>('');
   useEffect(() => {
     if (!externalModel || lastExtReqRef.current === externalModel.requestId) return;
     lastExtReqRef.current = externalModel.requestId;
-    setPs2AmgSlot(
+    if (externalModel.appendToScene) return;
+    lastPrimaryModelRef.current = externalModel;
+    const nextSlot =
       externalModel.selectedAmgIndices && externalModel.selectedAmgIndices.length > 0
         ? externalModel.selectedAmgIndices[0]
-        : 'auto',
-    );
+        : externalModel.defaultAllAmg
+          ? 'all'
+          : 'auto';
+    setPs2AmgSlot(nextSlot);
     setPs2FlipV(false);
     setPs2Csm1(false);
     setPs2NibbleSwap(false);
     setPs2FrontOnly(false);
   }, [externalModel]);
 
-  // Mount models sent straight from Conversor PS2 / Fases & Etapas (rebuild fresh so tab switches never show disposed geometry)
+  // Append extra models straight into the active scene once per requestId
   useEffect(() => {
-    if (!externalModel || !sceneApiRef.current) return;
+    if (
+      !externalModel ||
+      !externalModel.appendToScene ||
+      !sceneApiRef.current ||
+      lastAppendedReqRef.current === externalModel.requestId
+    ) {
+      return;
+    }
+    lastAppendedReqRef.current = externalModel.requestId;
     setError(null);
-    setStatus(`Convertendo ${externalModel.name}…`);
+    setStatus(`Adicionando ${externalModel.name} à cena…`);
+    try {
+      const base = parseBudokaiAsset(externalModel.bytes, externalModel.name);
+      if (!base.hasModel) {
+        setStatus('');
+        setError(
+          base.warnings[0] ??
+            `"${externalModel.name}" não contém malha 3D decodificável.`,
+        );
+        return;
+      }
+      const nonEmptySlots = base.amgSlots.filter((s) => s.totalTriangles > 0);
+      const selectedIndices = externalModel.defaultAllAmg
+        ? nonEmptySlots.map((s) => s.index)
+        : undefined;
+      const group = buildThreeGroupFromBudokai(base, selectedIndices, {
+        colorMode: 'auto',
+      });
+      const offsetX = externalModel.defaultAllAmg || group.userData.ps2Role === 'stage' ? 0 : 1.8;
+      sceneApiRef.current.addExtraModel(group, externalModel.name, offsetX);
+    } catch (err) {
+      setStatus('');
+      setError(`Erro ao adicionar modelo PS2: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [externalModel]);
+
+  // Mount primary model sent straight from Conversor PS2 / Fases & Etapas (rebuild fresh so tab switches never show disposed geometry)
+  useEffect(() => {
+    const activeModel = externalModel?.appendToScene ? lastPrimaryModelRef.current : externalModel;
+    if (!activeModel || !sceneApiRef.current) return;
+
+    const optionsKey = `${ps2AmgSlot}|${ps2FlipV}|${ps2Csm1}|${ps2NibbleSwap}|${ps2FrontOnly}`;
+    if (externalModel?.appendToScene && lastOptionsKeyRef.current === optionsKey) {
+      return;
+    }
+    lastOptionsKeyRef.current = optionsKey;
+
+    const isFreshPrimary =
+      Boolean(externalModel) &&
+      !externalModel?.appendToScene &&
+      lastMountedReqRef.current !== externalModel?.requestId;
+    if (isFreshPrimary && externalModel) {
+      lastMountedReqRef.current = externalModel.requestId;
+    }
+
+    const effectiveAmgSlot = isFreshPrimary && externalModel
+      ? externalModel.selectedAmgIndices && externalModel.selectedAmgIndices.length > 0
+        ? externalModel.selectedAmgIndices[0]
+        : externalModel.defaultAllAmg
+          ? 'all'
+          : 'auto'
+      : ps2AmgSlot;
+    const effectiveFlipV = isFreshPrimary ? false : ps2FlipV;
+    const effectiveCsm1 = isFreshPrimary ? false : ps2Csm1;
+    const effectiveNibble = isFreshPrimary ? false : ps2NibbleSwap;
+    const effectiveFrontOnly = isFreshPrimary ? false : ps2FrontOnly;
+
+    setError(null);
+    setStatus(`Convertendo ${activeModel.name}…`);
     try {
       const decodeOpts = {
-        flipV: ps2FlipV,
-        csm1Unswizzle8bpp: ps2Csm1,
-        nibbleSwap4bpp: ps2NibbleSwap,
+        flipV: effectiveFlipV,
+        csm1Unswizzle8bpp: effectiveCsm1,
+        nibbleSwap4bpp: effectiveNibble,
       };
-      const base = parseBudokaiAsset(externalModel.bytes, externalModel.name, decodeOpts);
+      const base = parseBudokaiAsset(activeModel.bytes, activeModel.name, decodeOpts);
       const parsed =
-        externalModel.amtBytes && base.textures.length === 0
+        activeModel.amtBytes && base.textures.length === 0
           ? {
               ...base,
-              textures: parseBudokaiAsset(externalModel.amtBytes, 'texturas.amt', decodeOpts)
+              textures: parseBudokaiAsset(activeModel.amtBytes, 'texturas.amt', decodeOpts)
                 .textures,
               hasTextures: true,
             }
@@ -1294,35 +1370,38 @@ export function Studio3DTab({
         setStatus('');
         setError(
           parsed.warnings[0] ??
-            `"${externalModel.name}" não contém malha 3D decodificável (verifique se é um arquivo .amb/.amo/.amg).`,
+            `"${activeModel.name}" não contém malha 3D decodificável (verifique se é um arquivo .amb/.amo/.amg).`,
         );
         return;
       }
 
       const nonEmptySlots = parsed.amgSlots.filter((s) => s.totalTriangles > 0);
       const selectedIndices =
-        ps2AmgSlot === 'all'
+        effectiveAmgSlot === 'all'
           ? nonEmptySlots.map((s) => s.index)
-          : ps2AmgSlot === 'auto'
-            ? undefined // buildThreeGroupFromBudokai picks the largest non-empty slot automatically
+          : effectiveAmgSlot === 'auto'
+            ? undefined // buildThreeGroupFromBudokai picks all slots for stages or largest non-empty slot otherwise
             : (() => {
-                const chosen = parsed.amgSlots.find((s) => s.index === ps2AmgSlot);
+                const chosen = parsed.amgSlots.find((s) => s.index === effectiveAmgSlot);
                 return chosen && chosen.totalTriangles > 0 ? [chosen.index] : undefined;
               })();
 
       const group = buildThreeGroupFromBudokai(parsed, selectedIndices, {
         colorMode: 'auto',
-        frontSideOnly: ps2FrontOnly,
+        frontSideOnly: effectiveFrontOnly,
       });
       const effectiveMode = (group.userData.ps2EffectiveColorMode as ColorMode) ?? 'colored';
       setColorMode(effectiveMode);
+      if (effectiveAmgSlot === 'auto' && group.userData.ps2Role === 'stage' && nonEmptySlots.length > 1) {
+        setPs2AmgSlot('all');
+      }
       setPs2Info({
         texCount: Number(group.userData.ps2TexCount ?? 0),
         colorTexCount: Number(group.userData.ps2ColorTexCount ?? 0),
         amgSlotCount: Number(group.userData.ps2AmgSlotCount ?? parsed.amgSlots.length),
         amgSlotsMeta: parsed.amgSlots.map((s) => ({ index: s.index, tris: s.totalTriangles })),
       });
-      sceneApiRef.current.setModel(group, externalModel.name);
+      sceneApiRef.current.setModel(group, activeModel.name);
     } catch (err) {
       setPs2Info(null);
       setStatus('');
@@ -1361,6 +1440,8 @@ export function Studio3DTab({
         const group = buildThreeGroupFromBudokai(parsed, undefined, { colorMode: 'auto' });
         if (!appendToScene) {
           setColorMode((group.userData.ps2EffectiveColorMode as ColorMode) ?? 'colored');
+          const nonEmptyCount = parsed.amgSlots.filter((s) => s.totalTriangles > 0).length;
+          setPs2AmgSlot(group.userData.ps2Role === 'stage' && nonEmptyCount > 1 ? 'all' : 'auto');
           setPs2Info({
             texCount: Number(group.userData.ps2TexCount ?? 0),
             colorTexCount: Number(group.userData.ps2ColorTexCount ?? 0),
@@ -1823,26 +1904,40 @@ export function Studio3DTab({
                             #AMT:{ps2Info.texCount} ({ps2Info.colorTexCount} cor)
                           </span>
                           {ps2Info.amgSlotCount > 1 && (
-                            <select
-                              value={ps2AmgSlot === 'auto' || ps2AmgSlot === 'all' ? ps2AmgSlot : String(ps2AmgSlot)}
-                              onChange={(e) => {
-                                const v = e.target.value;
-                                if (v === 'auto' || v === 'all') setPs2AmgSlot(v);
-                                else setPs2AmgSlot(Number(v));
-                              }}
-                              className="rounded border border-[#263248] bg-[#0B0E14] px-1.5 py-0.5 font-mono text-[10px] text-[#E6ECF5]"
-                              title="Trocar slot #AMG (Auto escolhe o maior não-vazio; TODOS junta todas as malhas do mapa)"
-                            >
-                              <option value="auto">Auto (maior)</option>
-                              <option value="all">
-                                TODOS ({ps2Info.amgSlotsMeta.reduce((acc, s) => acc + s.tris, 0).toLocaleString('pt-BR')}t)
-                              </option>
-                              {ps2Info.amgSlotsMeta.map((s) => (
-                                <option key={s.index} value={String(s.index)}>
-                                  AMG_{s.index} ({s.tris.toLocaleString('pt-BR')}t)
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setPs2AmgSlot('all')}
+                                className={`rounded border px-1.5 py-0.5 font-medium transition ${
+                                  ps2AmgSlot === 'all'
+                                    ? 'border-sky-500/60 bg-sky-600/30 text-sky-200'
+                                    : 'border-[#263248] bg-[#161D2B] text-[#9AA8C0] hover:border-sky-500/40 hover:text-white'
+                                }`}
+                                title="Juntar todas as partes #AMG do mapa de uma só vez"
+                              >
+                                Mapa completo
+                              </button>
+                              <select
+                                value={ps2AmgSlot === 'auto' || ps2AmgSlot === 'all' ? ps2AmgSlot : String(ps2AmgSlot)}
+                                onChange={(e) => {
+                                  const v = e.target.value;
+                                  if (v === 'auto' || v === 'all') setPs2AmgSlot(v);
+                                  else setPs2AmgSlot(Number(v));
+                                }}
+                                className="rounded border border-[#263248] bg-[#0B0E14] px-1.5 py-0.5 font-mono text-[10px] text-[#E6ECF5]"
+                                title="Trocar slot #AMG (Auto escolhe o maior não-vazio; TODOS junta todas as malhas do mapa)"
+                              >
+                                <option value="auto">Auto (maior)</option>
+                                <option value="all">
+                                  TODOS ({ps2Info.amgSlotsMeta.reduce((acc, s) => acc + s.tris, 0).toLocaleString('pt-BR')}t)
                                 </option>
-                              ))}
-                            </select>
+                                {ps2Info.amgSlotsMeta.map((s) => (
+                                  <option key={s.index} value={String(s.index)}>
+                                    AMG_{s.index} ({s.tris.toLocaleString('pt-BR')}t)
+                                  </option>
+                                ))}
+                              </select>
+                            </>
                           )}
                           <button
                             type="button"

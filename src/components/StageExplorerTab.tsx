@@ -38,7 +38,11 @@ interface StageExplorerTabProps {
   discData: DiscOverviewResponse | null;
   onOpenAfsFromIso: (entry: IsoFileEntry) => void;
   onOpenInConverter: (name: string, bytes: Uint8Array) => void;
-  onOpenDirectInStudio: (name: string, bytes: Uint8Array) => void;
+  onOpenDirectInStudio: (
+    name: string,
+    bytes: Uint8Array,
+    opts?: { defaultAllAmg?: boolean; appendToScene?: boolean },
+  ) => void;
   onOpenModule: (name: string) => void;
   onGoTab: (tab: 'iso' | 'stages' | 'afs' | 'converter' | 'studio' | 'overview' | 'modules' | 'cache') => void;
   initialStep?: FlowStep;
@@ -1685,29 +1689,54 @@ export function StageExplorerTab({
                         Códigos
                       </button>
                       {confirmed3d ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void (async () => {
-                              const buf = await readEntry();
-                              if (!buf || !activeScanArchive) return;
-                              onOpenDirectInStudio(
-                                `${activeScanArchive.name.replace(/\.afs$/i, '')}_${entry.name}`,
-                                buf,
-                              );
-                            })();
-                          }}
-                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-sans font-semibold ${
-                            role === 'stage'
-                              ? 'bg-sky-600/30 text-sky-200 hover:bg-sky-600/50'
-                              : role === 'character'
-                                ? 'bg-emerald-600/30 text-emerald-200 hover:bg-emerald-600/50'
-                                : 'bg-violet-600/30 text-violet-200 hover:bg-violet-600/50'
-                          }`}
-                          title={`Abrir ${entry.name} direto no Estúdio 3D`}
-                        >
-                          {role === 'stage' ? 'Mapa' : role === 'character' ? 'Pers.' : '3D'}
-                        </button>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void (async () => {
+                                const buf = await readEntry();
+                                if (!buf || !activeScanArchive) return;
+                                onOpenDirectInStudio(
+                                  `${activeScanArchive.name.replace(/\.afs$/i, '')}_${entry.name}`,
+                                  buf,
+                                  { defaultAllAmg: role === 'stage' },
+                                );
+                              })();
+                            }}
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-sans font-semibold ${
+                              role === 'stage'
+                                ? 'bg-sky-600/30 text-sky-200 hover:bg-sky-600/50'
+                                : role === 'character'
+                                  ? 'bg-emerald-600/30 text-emerald-200 hover:bg-emerald-600/50'
+                                  : 'bg-violet-600/30 text-violet-200 hover:bg-violet-600/50'
+                            }`}
+                            title={
+                              role === 'stage'
+                                ? `Abrir mapa completo ${entry.name} direto no Estúdio 3D`
+                                : `Abrir ${entry.name} direto no Estúdio 3D`
+                            }
+                          >
+                            {role === 'stage' ? 'Mapa' : role === 'character' ? 'Pers.' : '3D'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void (async () => {
+                                const buf = await readEntry();
+                                if (!buf || !activeScanArchive) return;
+                                onOpenDirectInStudio(
+                                  `${activeScanArchive.name.replace(/\.afs$/i, '')}_${entry.name}`,
+                                  buf,
+                                  { defaultAllAmg: role === 'stage', appendToScene: true },
+                                );
+                              })();
+                            }}
+                            className="rounded bg-[#161D2B] px-1.5 py-0.5 text-[10px] font-sans font-bold text-emerald-300 hover:bg-emerald-600/30 hover:text-emerald-100"
+                            title={`Juntar ${entry.name} na cena atual do Estúdio 3D`}
+                          >
+                            +
+                          </button>
+                        </div>
                       ) : texOnly ? (
                         <span
                           className="shrink-0 rounded bg-cyan-500/15 px-1.5 py-0.5 text-[9px] font-sans font-medium text-cyan-300"
@@ -1758,6 +1787,7 @@ export function StageExplorerTab({
                             onOpenDirectInStudio(
                               `${activeScanArchive?.name.replace(/\.afs$/i, '') ?? 'AFS'}_${inspectedEntry.name}`,
                               inspectedBytes,
+                              { defaultAllAmg: ambProbeMap[inspectedEntry.index]?.role === 'stage' },
                             )
                           }
                           className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"

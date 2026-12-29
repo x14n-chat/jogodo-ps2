@@ -616,7 +616,7 @@ function decodeAmgBlock(
       if (subBase + 0x10 > amgEnd) continue;
 
       const subCount = view.getUint32(subBase, true);
-      if (subCount === 0 || subCount > 256) continue;
+      if (subCount === 0 || subCount > 1024) continue;
 
       const tableStart = subBase + 0x10;
       if (tableStart + subCount * 4 > amgEnd) continue;
@@ -1100,16 +1100,27 @@ export function buildThreeGroupFromBudokai(
       : requestedMode;
 
   const nonEmptySlots = asset.amgSlots.filter((s) => s.totalTriangles > 0);
+  const firstSlotWithNodes = nonEmptySlots[0];
+  const detectedRole = firstSlotWithNodes
+    ? classifyBudokaiRole(
+        firstSlotWithNodes.nodeNames,
+        firstSlotWithNodes.nodeCount,
+        asset.fileSize,
+      )
+    : 'object';
+  const isFullStageDefault = detectedRole === 'stage' && nonEmptySlots.length > 1;
   const wanted =
     selectedAmgIndices && selectedAmgIndices.length > 0
       ? new Set(selectedAmgIndices)
       : new Set(
           nonEmptySlots.length > 0
-            ? [
-                nonEmptySlots.reduce((best, cur) =>
-                  cur.totalTriangles > best.totalTriangles ? cur : best,
-                ).index,
-              ]
+            ? isFullStageDefault
+              ? nonEmptySlots.map((s) => s.index)
+              : [
+                  nonEmptySlots.reduce((best, cur) =>
+                    cur.totalTriangles > best.totalTriangles ? cur : best,
+                  ).index,
+                ]
             : [],
         );
 
@@ -1184,7 +1195,7 @@ export function buildThreeGroupFromBudokai(
     const maxDim = Math.max(size.x, size.y, size.z);
     if (maxDim > 0) {
       const isWideMap = Math.max(size.x, size.z) > size.y * 1.65;
-      const targetExtent = isWideMap ? 16 : 3.2;
+      const targetExtent = isWideMap ? 20 : 3.2;
       const scale = targetExtent / maxDim;
       root.scale.setScalar(scale);
       root.updateMatrixWorld(true);
@@ -1200,6 +1211,7 @@ export function buildThreeGroupFromBudokai(
   root.userData.ps2TexCount = asset.textures.length;
   root.userData.ps2ColorTexCount = asset.textures.filter((t) => !t.isToonRamp && t.hasColor).length;
   root.userData.ps2AmgSlotCount = asset.amgSlots.length;
+  root.userData.ps2Role = detectedRole;
   return root;
 }
 

@@ -289,12 +289,7 @@ export function App() {
     setActiveTab('converter');
   };
 
-  const handleSendModelToStudio = (payload: {
-    name: string;
-    bytes: Uint8Array;
-    amtBytes?: Uint8Array;
-    selectedAmgIndices?: number[];
-  }) => {
+  const handleSendModelToStudio = (payload: Omit<StudioModelBridge, 'requestId'>) => {
     bridgeReqRef.current += 1;
     setStudioModelBridge({ ...payload, requestId: bridgeReqRef.current });
     setActiveTab('studio');
@@ -409,7 +404,14 @@ export function App() {
             discData={effectiveData}
             onOpenAfsFromIso={handleOpenAfsFromIso}
             onOpenInConverter={handleOpenInConverter}
-            onOpenDirectInStudio={(name, bytes) => handleSendModelToStudio({ name, bytes })}
+            onOpenDirectInStudio={(name, bytes, opts) =>
+              handleSendModelToStudio({
+                name,
+                bytes,
+                defaultAllAmg: opts?.defaultAllAmg,
+                appendToScene: opts?.appendToScene,
+              })
+            }
             onOpenModule={handleOpenModule}
             onGoTab={setActiveTab}
             initialStep={stagesJumpStep}
